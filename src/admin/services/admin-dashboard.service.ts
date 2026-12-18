@@ -17,11 +17,17 @@ import { Merchant } from '../../merchant/entities/merchant.entity';
 import { Parcel, ParcelStatus } from '../../parcels/entities/parcel.entity';
 import { Rider } from '../../riders/entities/rider.entity';
 import {
+  RIDER_DASHBOARD_ACTIVE_ASSIGNMENT_STATUSES,
+  RIDER_DASHBOARD_STATUS_LABELS,
+  RiderDashboardStatus,
+} from '../../riders/rider-dashboard-status';
+import {
   AdminDashboardEarningTrendsQueryDto,
   AdminDashboardFlowQueryDto,
   AdminDashboardFlowRange,
   AdminDashboardLifetimeQueryDto,
   AdminDashboardOverviewQueryDto,
+  AdminDashboardRiderQueryDto,
 } from '../dto/admin-dashboard-query.dto';
 
 type DateRange = {
@@ -57,6 +63,30 @@ type TodayStatusRaw = {
 type RiderCountsRaw = {
   total_count: unknown;
   active_count: unknown;
+};
+
+type RiderStatusRaw = {
+  id: string | null;
+  rider_code: string | null;
+  name: string;
+  phone: string | null;
+  photo: string | null;
+  bike_type: string | null;
+  status: Exclude<RiderDashboardStatus, RiderDashboardStatus.ALL>;
+  assigned_parcels_count: string | number;
+  is_active: boolean;
+  created_at: Date;
+  all_count: string | number;
+  on_duty_count: string | number;
+  break_count: string | number;
+  leave_count: string | number;
+};
+
+const RIDER_STATUS_SORT_COLUMNS = {
+  created_at: 'rider_page.created_at',
+  full_name: 'LOWER(rider_page.name)',
+  status: 'rider_page.status',
+  assigned_parcels_count: 'rider_page.assigned_parcels_count',
 };
 
 type HubCountsRaw = {
@@ -339,6 +369,141 @@ export class AdminDashboardService {
         total: riderApproval + merchantPayment + merchantApproval,
       },
       actions,
+    };
+  }
+
+  async getRiderStatus(query: AdminDashboardRiderQueryDto) {
+    const page = query.page ?? 1;
+    const limit = query.limit ?? 20;
+    const status = query.status ?? RiderDashboardStatus.ALL;
+    const order = query.order ?? 'DESC';
+    const sortColumn = RIDER_STATUS_SORT_COLUMNS[query.sortBy ?? 'created_at'];
+
+    const fleet = this.riderRepository
+      .createQueryBuilder('rider')
+      .leftJoin('rider.user', 'account')
+      .leftJoin(
+        'rider.assignedParcels',
+        'assignment',
+        'assignment.status IN (:...assignmentStatuses)',
+        { assignmentStatuses: RIDER_DASHBOARD_ACTIVE_ASSIGNMENT_STATUSES },
+      )
+      .select('rider.id', 'id')
+      .addSelect('rider.rider_code', 'rider_code')
+      .addSelect("COALESCE(account.full_name, 'N/A')", 'name')
+      .addSelect('account.phone', 'phone')
+      .addSelect('rider.photo', 'photo')
+      .addSelect('rider.bike_type', 'bike_type')
+      .addSelect('rider.is_active', 'is_active')
+      .addSelect('rider.created_at', 'created_at')
+      .addSelect('COUNT(assignment.id)', 'assigned_parcels_count')
+      .addSelect(
+        `CASE WHEN NOT rider.is_active THEN :leave
+              WHEN COUNT(assignment.id) > 0 THEN :onDuty
+              ELSE :onBreak END`,
+        'status',
+      )
+      .groupBy('rider.id')
+      .addGroupBy('account.id')
+      .setParameters({
+        leave: RiderDashboardStatus.LEAVE,
+        onDuty: RiderDashboardStatus.ON_DUTY,
+        onBreak: RiderDashboardStatus.BREAK,
+      });
+
+    const search = query.search?.trim();
+    if (search) {
+      fleet.where(
+        '(LOWER(account.full_name) LIKE LOWER(:search) OR LOWER(account.phone) LIKE LOWER(:search) OR LOWER(rider.rider_code) LIKE LOWER(:search))',
+        { search: `%${search}%` },
+      );
+    }
+
+    // Read the counts and page from the same snapshot, including empty pages.
+    const rows = await this.riderRepository.manager
+      .createQueryBuilder()
+      .addCommonTableExpression(fleet, 'rider_fleet')
+      .select('rider_counts.*')
+      .addSelect('rider_page.*')
+      .from(
+        (builder) =>
+          builder
+            .select('COUNT(*)', 'all_count')
+            .addSelect(
+              'COUNT(CASE WHEN status = :onDuty THEN 1 END)',
+              'on_duty_count',
+            )
+            .addSelect(
+              'COUNT(CASE WHEN status = :onBreak THEN 1 END)',
+              'break_count',
+            )
+            .addSelect(
+              'COUNT(CASE WHEN status = :leave THEN 1 END)',
+              'leave_count',
+            )
+            .from('rider_fleet', 'counted_rider'),
+        'rider_counts',
+      )
+      .leftJoin(
+        (builder) => {
+          const riders = builder
+            .select('rider_page.*')
+            .from('rider_fleet', 'rider_page')
+            .orderBy(sortColumn, order)
+            .addOrderBy('rider_page.id', 'ASC')
+            .limit(limit)
+            .offset((page - 1) * limit);
+          if (status !== RiderDashboardStatus.ALL) {
+            riders.where('rider_page.status = :status', { status });
+          }
+          return riders;
+        },
+        'rider_page',
+        '1 = 1',
+      )
+      .orderBy(sortColumn, order)
+      .addOrderBy('rider_page.id', 'ASC')
+      .getRawMany<RiderStatusRaw>();
+
+    const summary = rows[0];
+    const counts = {
+      all: this.toCount(summary?.all_count),
+      on_duty: this.toCount(summary?.on_duty_count),
+      break: this.toCount(summary?.break_count),
+      leave: this.toCount(summary?.leave_count),
+    };
+    const total = counts[status];
+    const totalPages = Math.ceil(total / limit);
+
+    return {
+      counts,
+      items: rows.flatMap((row) =>
+        row.id === null
+          ? []
+          : [
+              {
+                id: row.id,
+                rider_code: row.rider_code,
+                name: row.name,
+                phone: row.phone,
+                photo: row.photo,
+                bike_type: row.bike_type,
+                status: row.status,
+                status_label: RIDER_DASHBOARD_STATUS_LABELS[row.status],
+                assigned_parcels_count: this.toCount(row.assigned_parcels_count),
+                is_active: Boolean(row.is_active),
+                created_at: row.created_at,
+              },
+            ],
+      ),
+      pagination: {
+        total,
+        page,
+        limit,
+        totalPages,
+        hasNext: page < totalPages,
+        hasPrev: page > 1,
+      },
     };
   }
 

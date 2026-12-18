@@ -17,6 +17,7 @@ import { Store, StoreStatus } from '../stores/entities/store.entity';
 import { Merchant } from '../merchant/entities/merchant.entity';
 import { Rider } from '../riders/entities/rider.entity';
 import { Parcel, ParcelStatus } from '../parcels/entities/parcel.entity';
+import { PARCEL_RECEIPT_STATUSES } from '../parcels/parcel-receipt-statuses';
 import { ParcelTrackingActorType } from '../parcels/parcel-tracking.types';
 import {
   PaginatedResponse,
@@ -42,11 +43,15 @@ export class PickupRequestsService {
 
   private async updateParcelPickupLifecycle(
     pickupRequestId: string,
-    status: ParcelStatus.OUT_FOR_PICKUP | ParcelStatus.PICKED_UP,
+    status:
+      | ParcelStatus.PENDING
+      | ParcelStatus.OUT_FOR_PICKUP
+      | ParcelStatus.PICKED_UP,
     actorType: ParcelTrackingActorType,
     actorId: string,
     parcelIds?: string[],
     targetPickupRequestId?: string,
+    parcelRepository: Repository<Parcel> = this.parcelRepository,
   ): Promise<number> {
     if (parcelIds && parcelIds.length === 0) return 0;
 
@@ -55,7 +60,7 @@ export class PickupRequestsService {
     };
     if (parcelIds) where.id = In(parcelIds);
 
-    const parcels = await this.parcelRepository.find({ where });
+    const parcels = await parcelRepository.find({ where });
     if (parcelIds && parcels.length !== parcelIds.length) {
       throw new BadRequestException(
         'One or more selected parcels do not belong to this pickup request',
@@ -65,12 +70,18 @@ export class PickupRequestsService {
     const eligible = parcels.filter((parcel) =>
       status === ParcelStatus.OUT_FOR_PICKUP
         ? parcel.status === ParcelStatus.PENDING
+        : status === ParcelStatus.PENDING
+          ? parcel.status === ParcelStatus.OUT_FOR_PICKUP
         : [
             ParcelStatus.PENDING,
             ParcelStatus.OUT_FOR_PICKUP,
-            ParcelStatus.PICKED_UP,
           ].includes(parcel.status),
     );
+    if (parcelIds && eligible.length !== parcelIds.length) {
+      throw new BadRequestException(
+        'One or more selected parcels are no longer available for pickup',
+      );
+    }
     const occurredAt = new Date();
 
     for (const parcel of eligible) {
@@ -89,7 +100,7 @@ export class PickupRequestsService {
           pickup_request_id: targetPickupRequestId || pickupRequestId,
         },
       };
-      await this.parcelRepository.save(parcel);
+      await parcelRepository.save(parcel);
     }
 
     return eligible.length;
@@ -99,12 +110,14 @@ export class PickupRequestsService {
    * Generate unique request code in format: REQ-2001, REQ-2002, etc.
    * Starts from 2001 and increments
    */
-  private async generateRequestCode(): Promise<string> {
+  private async generateRequestCode(
+    repository: Repository<PickupRequest> = this.pickupRequestRepository,
+  ): Promise<string> {
     const maxRetries = 5;
 
     for (let attempt = 0; attempt < maxRetries; attempt++) {
       // Get the highest existing request code
-      const lastRequest = await this.pickupRequestRepository
+      const lastRequest = await repository
         .createQueryBuilder('pickup')
         .where('pickup.request_code IS NOT NULL')
         .orderBy('pickup.request_code', 'DESC')
@@ -123,7 +136,7 @@ export class PickupRequestsService {
       const newCode = `REQ-${nextNumber}`;
 
       // Check if this code already exists (race condition protection)
-      const existing = await this.pickupRequestRepository.findOne({
+      const existing = await repository.findOne({
         where: { request_code: newCode },
       });
 
@@ -927,6 +940,10 @@ export class PickupRequestsService {
       );
     }
 
+    if (this.isAwaitingReceipt(pickupRequest)) {
+      throw new ConflictException('Receive the reported parcels to confirm this pickup');
+    }
+
     pickupRequest.status = PickupRequestStatus.PICKED_UP;
     pickupRequest.picked_up_at = new Date();
 
@@ -984,6 +1001,10 @@ export class PickupRequestsService {
       );
     }
 
+    if (this.isAwaitingReceipt(pickupRequest)) {
+      throw new ConflictException('Waiting for Hub/Admin to receive the parcels');
+    }
+
     pickupRequest.status = PickupRequestStatus.CANCELLED;
     pickupRequest.cancelled_at = new Date();
 
@@ -1012,6 +1033,154 @@ export class PickupRequestsService {
 
       await this.pickupRequestRepository.save(pickupRequest);
     }
+  }
+
+  /** Remove parcels already received directly from an unfinished pickup task.
+   * Completed pickup records retain their parcel links for history.
+   */
+  async reconcileReceivedParcels(id: string): Promise<void> {
+    await this.pickupRequestRepository.manager.transaction(async (manager) => {
+      const requests = manager.getRepository(PickupRequest);
+      const parcels = manager.getRepository(Parcel);
+      const request = await requests.findOne({ where: { id }, lock: { mode: 'pessimistic_write' } });
+      if (request) await this.reconcilePickupReceipt(request, requests, parcels);
+    });
+  }
+
+  async saveLinkedParcelReceipt(parcel: Parcel): Promise<void> {
+    const pickupId = parcel.pickup_request_id;
+    if (!pickupId) throw new BadRequestException('Parcel has no pickup request');
+
+    await this.pickupRequestRepository.manager.transaction(async (manager) => {
+      const requests = manager.getRepository(PickupRequest);
+      const parcels = manager.getRepository(Parcel);
+      // Keep the same lock order as rider completion: pickup, then parcel.
+      const request = await requests.findOne({
+        where: { id: pickupId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      const latest = await parcels.findOne({
+        where: { id: parcel.id },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!latest || latest.pickup_request_id !== pickupId ||
+          !PARCEL_RECEIPT_STATUSES.includes(latest.status)) {
+        throw new ConflictException('Parcel changed. Refresh the receipt list and retry.');
+      }
+      await parcels.save(parcel);
+      if (request) await this.reconcilePickupReceipt(request, requests, parcels);
+    });
+  }
+
+  private isAwaitingReceipt(request: PickupRequest): boolean {
+    return request.status === PickupRequestStatus.CONFIRMED && request.picked_up_count > 0;
+  }
+
+  private async reconcilePickupReceipt(
+    request: PickupRequest,
+    requests: Repository<PickupRequest>,
+    parcels: Repository<Parcel>,
+  ): Promise<void> {
+    if (request.status !== PickupRequestStatus.PENDING &&
+        request.status !== PickupRequestStatus.CONFIRMED) return;
+
+    const linked = await parcels.find({ where: { pickup_request_id: request.id } });
+    const received = linked.filter((parcel) => !PARCEL_RECEIPT_STATUSES.includes(parcel.status));
+
+    if (this.isAwaitingReceipt(request)) {
+      const confirmed = received.filter((parcel) => parcel.received_at);
+      if (confirmed.length < request.picked_up_count) return;
+      await this.completeReportedPickup(request, linked, confirmed, requests, parcels);
+      return;
+    }
+
+    if (!received.length) return;
+    await parcels.update(
+      { id: In(received.map((parcel) => parcel.id)) },
+      { pickup_request_id: null },
+    );
+    request.actual_parcels = linked.length - received.length;
+    request.estimated_parcels = Math.max(
+      request.actual_parcels,
+      request.estimated_parcels - received.length,
+    );
+    if (request.estimated_parcels === 0) {
+      request.status = PickupRequestStatus.CANCELLED;
+      request.cancelled_at = new Date();
+      request.assigned_rider_id = null;
+    }
+    await requests.save(request);
+  }
+
+  private async completeReportedPickup(
+    request: PickupRequest,
+    linked: Parcel[],
+    confirmed: Parcel[],
+    requests: Repository<PickupRequest>,
+    parcels: Repository<Parcel>,
+  ): Promise<void> {
+    const reportedCount = request.picked_up_count;
+    const recorded = confirmed
+      .sort((a, b) => a.received_at!.getTime() - b.received_at!.getTime() || a.id.localeCompare(b.id))
+      .slice(0, reportedCount);
+    const recordedIds = new Set(recorded.map((parcel) => parcel.id));
+    const waiting = linked.filter((parcel) => PARCEL_RECEIPT_STATUSES.includes(parcel.status));
+    const extraReceipts = confirmed.filter((parcel) => !recordedIds.has(parcel.id));
+    const remaining = Math.max(
+      waiting.length,
+      request.estimated_parcels - reportedCount - extraReceipts.length,
+    );
+    const completion = {
+      estimated_parcels: reportedCount,
+      actual_parcels: reportedCount,
+      picked_up_count: reportedCount,
+      status: PickupRequestStatus.PICKED_UP,
+      picked_up_at: request.picked_up_at || new Date(),
+      completed_by_rider_id: request.assigned_rider_id,
+      assigned_rider_id: null,
+      rider_assigned_at: null,
+      confirmed_at: null,
+    };
+
+    if (remaining === 0) {
+      const extraIds = linked.filter((parcel) => !recordedIds.has(parcel.id)).map((parcel) => parcel.id);
+      if (extraIds.length) await parcels.update({ id: In(extraIds) }, { pickup_request_id: null });
+      await requests.save(Object.assign(request, completion));
+      return;
+    }
+
+    const completed = await requests.save(requests.create({
+      ...completion,
+      merchant_id: request.merchant_id,
+      store_id: request.store_id,
+      hub_id: request.hub_id,
+      request_code: await this.generateRequestCode(requests),
+      requested_at: request.requested_at,
+    }));
+    await parcels.update({ id: In([...recordedIds]) }, { pickup_request_id: completed.id });
+    const detachIds = linked
+      .filter((parcel) => !recordedIds.has(parcel.id) && !PARCEL_RECEIPT_STATUSES.includes(parcel.status))
+      .map((parcel) => parcel.id);
+    if (detachIds.length) await parcels.update({ id: In(detachIds) }, { pickup_request_id: null });
+
+    await this.updateParcelPickupLifecycle(
+      request.id,
+      ParcelStatus.PENDING,
+      ParcelTrackingActorType.HUB,
+      request.hub_id,
+      undefined,
+      undefined,
+      parcels,
+    );
+    request.status = PickupRequestStatus.PENDING;
+    request.estimated_parcels = remaining;
+    request.actual_parcels = waiting.length;
+    request.picked_up_count = 0;
+    request.picked_up_at = null;
+    request.assigned_rider_id = null;
+    request.rider_assigned_at = null;
+    request.confirmed_at = null;
+    await requests.save(request);
   }
 
   /**
@@ -1142,6 +1311,13 @@ export class PickupRequestsService {
     }
 
     // Assign rider and update status to CONFIRMED
+    await this.reconcileReceivedParcels(pickupId);
+    const reconciled = await this.pickupRequestRepository.findOneByOrFail({ id: pickupId });
+    if (reconciled.status !== PickupRequestStatus.PENDING) {
+      throw new BadRequestException('No parcels remain to collect for this pickup');
+    }
+    pickup.estimated_parcels = reconciled.estimated_parcels;
+    pickup.actual_parcels = reconciled.actual_parcels;
     pickup.assigned_rider_id = riderId;
     pickup.rider_assigned_at = new Date();
     pickup.status = PickupRequestStatus.CONFIRMED;
@@ -1208,12 +1384,39 @@ export class PickupRequestsService {
     return Array.from(grouped.values());
   }
 
+  private findRiderCompletedPickups(
+    riderId: string,
+    includeReported = true,
+  ): Promise<PickupRequest[]> {
+    const query = this.pickupRequestRepository
+      .createQueryBuilder('pickup')
+      .leftJoinAndSelect('pickup.store', 'store')
+      .leftJoinAndSelect('pickup.merchant', 'merchant')
+      .leftJoin(
+        'pickup.parcels',
+        'parcel',
+        'parcel.status = :parcelStatus AND parcel.received_at IS NULL',
+        { parcelStatus: ParcelStatus.PICKED_UP },
+      )
+      .where(
+        '(pickup.status = :pickedUp AND pickup.completed_by_rider_id = :riderId AND parcel.id IS NOT NULL)',
+        { pickedUp: PickupRequestStatus.PICKED_UP, riderId },
+      );
+    if (includeReported) {
+      query.orWhere(
+        '(pickup.status = :confirmed AND pickup.assigned_rider_id = :riderId AND pickup.picked_up_count > 0)',
+        { confirmed: PickupRequestStatus.CONFIRMED },
+      );
+    }
+    return query.orderBy('pickup.picked_up_at', 'DESC').getMany();
+  }
+
   /**
-   * Get rider's pickup requests (grouped by store+date)
+   * Get the rider's pickup tasks.
    *
    * Rider Pickup Section:
-   * - pending: CONFIRMED (assigned to rider, in progress)
-   * - completed: PICKED_UP (completed by this rider - uses completed_by_rider_id)
+   * - pending: assigned to the rider without a quantity report
+   * - completed: rider has reported or collected parcels that Hub/Admin must receive
    *
    * @param riderId - Rider ID
    * @param status - Specific status filter (overrides filter)
@@ -1224,86 +1427,33 @@ export class PickupRequestsService {
     status?: PickupRequestStatus,
     filter?: string,
   ) {
-    let pickups: PickupRequest[] = [];
-
-    // If specific status is provided, use it (takes priority)
-    if (status) {
-      pickups = await this.pickupRequestRepository.find({
-        where: { assigned_rider_id: riderId, status },
-        relations: ['store', 'merchant'],
-        order: { requested_at: 'ASC' },
-      });
-    } else if (filter) {
-      switch (filter) {
-        case 'pending':
-          // Pickup section - Pending (assigned, in progress)
-          pickups = await this.pickupRequestRepository.find({
-            where: {
-              assigned_rider_id: riderId,
-              status: PickupRequestStatus.CONFIRMED,
-            },
-            relations: ['store', 'merchant'],
-            order: { requested_at: 'ASC' },
-          });
-          break;
-        case 'completed':
-          // Pickup section - Completed BY THIS RIDER
-          pickups = await this.pickupRequestRepository.find({
-            where: {
-              completed_by_rider_id: riderId,
-              status: PickupRequestStatus.PICKED_UP,
-            },
-            relations: ['store', 'merchant'],
-            order: { picked_up_at: 'DESC' },
-          });
-          break;
-        case 'all':
-          // All - both assigned (in progress) and completed (by this rider)
-          const assigned = await this.pickupRequestRepository.find({
-            where: { assigned_rider_id: riderId },
-            relations: ['store', 'merchant'],
-          });
-          const completed = await this.pickupRequestRepository.find({
-            where: {
-              completed_by_rider_id: riderId,
-              status: PickupRequestStatus.PICKED_UP,
-            },
-            relations: ['store', 'merchant'],
-          });
-          pickups = [...assigned, ...completed];
-          break;
-        default:
-          // Default: pending pickups
-          pickups = await this.pickupRequestRepository.find({
-            where: {
-              assigned_rider_id: riderId,
-              status: PickupRequestStatus.CONFIRMED,
-            },
-            relations: ['store', 'merchant'],
-            order: { requested_at: 'ASC' },
-          });
-      }
-    } else {
-      // Default: show pending pickups
-      pickups = await this.pickupRequestRepository.find({
-        where: {
-          assigned_rider_id: riderId,
-          status: PickupRequestStatus.CONFIRMED,
-        },
-        relations: ['store', 'merchant'],
-        order: { requested_at: 'ASC' },
-      });
+    if (status === PickupRequestStatus.PICKED_UP) {
+      return this.findRiderCompletedPickups(riderId, false);
+    }
+    if (!status && filter === 'completed') {
+      return this.findRiderCompletedPickups(riderId);
     }
 
-    // Group by store+date and aggregate pickup_count
-    return this.groupPickupsByStoreAndDate(pickups);
+    const assigned = await this.pickupRequestRepository.find({
+      where: {
+        assigned_rider_id: riderId,
+        status: status ?? PickupRequestStatus.CONFIRMED,
+        picked_up_count: 0,
+      },
+      relations: ['store', 'merchant'],
+      order: { requested_at: 'ASC' },
+    });
+    if (!status && filter === 'all') {
+      return [...assigned, ...await this.findRiderCompletedPickups(riderId)];
+    }
+    return assigned;
   }
 
   /**
    * Get single pickup request details for rider drill-down view.
    *
-   * tab=pending   -> only CONFIRMED pickups assigned to this rider
-   * tab=completed -> only PICKED_UP pickups completed by this rider
+   * tab=pending   -> assigned pickups without a report
+   * tab=completed -> the rider's reported or completed pickups
    * tab=all       -> either of the above
    */
   async getRiderPickupDetail(
@@ -1338,13 +1488,16 @@ export class PickupRequestsService {
       throw new NotFoundException('Pickup request not found');
     }
 
-    const isPendingForRider =
-      pickup.status === PickupRequestStatus.CONFIRMED &&
-      pickup.assigned_rider_id === riderId;
+    const isAssignedToRider = pickup.assigned_rider_id === riderId;
+    const isReportedForRider = isAssignedToRider && this.isAwaitingReceipt(pickup);
+    const isPendingForRider = isAssignedToRider &&
+      pickup.status === PickupRequestStatus.CONFIRMED && !isReportedForRider;
 
     const isCompletedForRider =
-      pickup.status === PickupRequestStatus.PICKED_UP &&
-      pickup.completed_by_rider_id === riderId;
+      isReportedForRider || (
+        pickup.status === PickupRequestStatus.PICKED_UP &&
+        pickup.completed_by_rider_id === riderId
+      );
 
     if (normalizedTab === 'pending' && !isPendingForRider) {
       throw new ForbiddenException(
@@ -1412,7 +1565,8 @@ export class PickupRequestsService {
    * Rider completes pickup with actual count
    *
    * Flow:
-   * - If rider picks ALL parcels → original request marked as PICKED_UP
+   * - A quantity report waits for receipt to confirm parcel identity.
+   * - If an ID-based pickup includes all parcels, the original request is completed.
    * - If rider picks SOME parcels:
    *   - Original request: remaining parcels, status PENDING (can be reassigned)
    *   - NEW completed request: picked parcels, status PICKED_UP (for tracking)
@@ -1429,82 +1583,124 @@ export class PickupRequestsService {
     pickedUpCount?: number,
     notes?: string,
     parcelIds?: string[],
-  ): Promise<{ pickup: PickupRequest; remaining: number; pickedUp: number }> {
-    // Find pickup request
-    const pickup = await this.pickupRequestRepository.findOne({
-      where: { id: pickupId },
-      relations: ['store', 'merchant'],
-    });
-
-    if (!pickup) {
-      throw new NotFoundException('Pickup request not found');
-    }
-
-    // Verify pickup is assigned to this rider
-    if (pickup.assigned_rider_id !== riderId) {
-      throw new ForbiddenException('This pickup is not assigned to you');
-    }
-
-    // Verify pickup is in CONFIRMED status
-    if (pickup.status !== PickupRequestStatus.CONFIRMED) {
-      throw new BadRequestException(
-        'Only CONFIRMED pickups can be marked as completed',
-      );
-    }
-
-    const originalEstimated = pickup.estimated_parcels;
-
-    // Use provided count or default to estimated_parcels (full pickup)
-    const actualPickedCount =
-      pickedUpCount !== undefined ? pickedUpCount : originalEstimated;
-
-    // Validate picked count
-    if (actualPickedCount < 0) {
-      throw new BadRequestException('Picked up count cannot be negative');
-    }
-
-    if (actualPickedCount > originalEstimated) {
-      throw new BadRequestException(
-        `Picked up count (${actualPickedCount}) cannot exceed estimated parcels (${originalEstimated})`,
-      );
-    }
-
-    if (parcelIds && parcelIds.length !== actualPickedCount) {
-      throw new BadRequestException(
-        'parcel_ids length must match picked_up_count',
-      );
-    }
-
-    // Calculate remaining
-    const remaining = originalEstimated - actualPickedCount;
-
-    let completedPickup: PickupRequest;
-
-    if (remaining > 0) {
-      // PARTIAL PICKUP: Create completed record + update original for remaining
-
-      // 1. Create NEW completed pickup request for picked parcels
-      const completedRequestCode = await this.generateRequestCode();
-
-      completedPickup = this.pickupRequestRepository.create({
-        merchant_id: pickup.merchant_id,
-        store_id: pickup.store_id,
-        hub_id: pickup.hub_id,
-        request_code: completedRequestCode,
-        estimated_parcels: actualPickedCount,
-        picked_up_count: actualPickedCount,
-        status: PickupRequestStatus.PICKED_UP,
-        picked_up_at: new Date(),
-        completed_by_rider_id: riderId, // Track who completed it
-        comment: notes
-          ? `Partial pickup from ${pickup.request_code}. Rider notes: ${notes}`
-          : `Partial pickup from ${pickup.request_code}`,
-        requested_at: pickup.requested_at,
+    confirmOnReceipt = false,
+  ): Promise<{
+    pickup: PickupRequest;
+    remaining: number;
+    pickedUp: number;
+    awaitingReceipt?: boolean;
+  }> {
+    return this.pickupRequestRepository.manager.transaction(async (manager) => {
+      const pickupRepository = manager.getRepository(PickupRequest);
+      const parcelRepository = manager.getRepository(Parcel);
+      const pickup = await pickupRepository.findOne({
+        where: { id: pickupId },
+        lock: { mode: 'pessimistic_write' },
       });
 
-      await this.pickupRequestRepository.save(completedPickup);
+      if (!pickup) {
+        throw new NotFoundException('Pickup request not found');
+      }
+      if (pickup.assigned_rider_id !== riderId) {
+        throw new ForbiddenException('This pickup is not assigned to you');
+      }
+      if (pickup.status !== PickupRequestStatus.CONFIRMED) {
+        throw new BadRequestException(
+          'Only CONFIRMED pickups can be marked as completed',
+        );
+      }
 
-      if (parcelIds) {
+      const originalEstimated = pickup.estimated_parcels;
+      const actualPickedCount =
+        pickedUpCount !== undefined ? pickedUpCount : originalEstimated;
+      if (!Number.isInteger(actualPickedCount) ||
+          actualPickedCount < 0 || actualPickedCount > originalEstimated) {
+        throw new BadRequestException(
+          `Picked up count must be between 0 and ${originalEstimated}`,
+        );
+      }
+      if (confirmOnReceipt && parcelIds !== undefined) {
+        throw new BadRequestException('Report a quantity or send parcel IDs, not both');
+      }
+      if (this.isAwaitingReceipt(pickup)) {
+        if (confirmOnReceipt && actualPickedCount === pickup.picked_up_count) {
+          return {
+            pickup,
+            remaining: originalEstimated - actualPickedCount,
+            pickedUp: actualPickedCount,
+            awaitingReceipt: true,
+          };
+        }
+        throw new ConflictException('A pickup quantity has already been reported');
+      }
+      if (confirmOnReceipt && actualPickedCount > 0) {
+        pickup.picked_up_count = actualPickedCount;
+        pickup.picked_up_at = new Date();
+        if (notes) pickup.comment = `${pickup.comment || ''}\nRider notes: ${notes}`.trim();
+        const saved = await pickupRepository.save(pickup);
+        return {
+          pickup: saved,
+          remaining: originalEstimated - actualPickedCount,
+          pickedUp: actualPickedCount,
+          awaitingReceipt: true,
+        };
+      }
+      if (parcelIds && parcelIds.length !== actualPickedCount) {
+        throw new BadRequestException(
+          'parcel_ids length must match picked_up_count',
+        );
+      }
+      if (actualPickedCount > 0 && originalEstimated > actualPickedCount && !parcelIds) {
+        throw new BadRequestException(
+          'Select the exact parcels collected for a partial pickup',
+        );
+      }
+
+      const remaining = originalEstimated - actualPickedCount;
+      const occurredAt = new Date();
+      if (actualPickedCount === 0) {
+        // No parcels were collected. Release the task for reassignment and put
+        // any parcels marked OUT_FOR_PICKUP back into the Hub receive queue.
+        await this.updateParcelPickupLifecycle(
+          pickup.id,
+          ParcelStatus.PENDING,
+          ParcelTrackingActorType.RIDER,
+          riderId,
+          undefined,
+          undefined,
+          parcelRepository,
+        );
+        pickup.status = PickupRequestStatus.PENDING;
+        pickup.assigned_rider_id = null;
+        pickup.rider_assigned_at = null;
+        pickup.confirmed_at = null;
+        if (notes) pickup.comment = `${pickup.comment || ''}\nNo parcels collected: ${notes}`.trim();
+        const savedPickup = await pickupRepository.save(pickup);
+        return { pickup: savedPickup, remaining, pickedUp: 0 };
+      }
+
+      let completedPickup: PickupRequest;
+      if (remaining > 0) {
+        const completedRequestCode = await this.generateRequestCode(
+          pickupRepository,
+        );
+        completedPickup = pickupRepository.create({
+          merchant_id: pickup.merchant_id,
+          store_id: pickup.store_id,
+          hub_id: pickup.hub_id,
+          request_code: completedRequestCode,
+          estimated_parcels: actualPickedCount,
+          actual_parcels: actualPickedCount,
+          picked_up_count: actualPickedCount,
+          status: PickupRequestStatus.PICKED_UP,
+          picked_up_at: occurredAt,
+          completed_by_rider_id: riderId,
+          comment: notes
+            ? `Partial pickup from ${pickup.request_code}. Rider notes: ${notes}`
+            : `Partial pickup from ${pickup.request_code}`,
+          requested_at: pickup.requested_at,
+        });
+        completedPickup = await pickupRepository.save(completedPickup);
         await this.updateParcelPickupLifecycle(
           pickup.id,
           ParcelStatus.PICKED_UP,
@@ -1512,60 +1708,56 @@ export class PickupRequestsService {
           riderId,
           parcelIds,
           completedPickup.id,
+          parcelRepository,
+        );
+        await this.updateParcelPickupLifecycle(
+          pickup.id,
+          ParcelStatus.PENDING,
+          ParcelTrackingActorType.RIDER,
+          riderId,
+          undefined,
+          undefined,
+          parcelRepository,
+        );
+
+        pickup.estimated_parcels = remaining;
+        pickup.actual_parcels = remaining;
+        pickup.status = PickupRequestStatus.PENDING;
+        pickup.assigned_rider_id = null;
+        pickup.rider_assigned_at = null;
+        pickup.confirmed_at = null;
+        if (notes) {
+          pickup.comment = `${pickup.comment || ''}\nPartial pickup: ${actualPickedCount} collected, ${remaining} remaining. ${notes}`.trim();
+        }
+        await pickupRepository.save(pickup);
+      } else {
+        pickup.status = PickupRequestStatus.PICKED_UP;
+        pickup.picked_up_at = occurredAt;
+        pickup.picked_up_count = actualPickedCount;
+        pickup.actual_parcels = actualPickedCount;
+        pickup.completed_by_rider_id = riderId;
+        pickup.assigned_rider_id = null;
+        pickup.rider_assigned_at = null;
+        pickup.confirmed_at = null;
+        if (notes) pickup.comment = `${pickup.comment || ''}\nRider notes: ${notes}`.trim();
+        completedPickup = await pickupRepository.save(pickup);
+        await this.updateParcelPickupLifecycle(
+          pickup.id,
+          ParcelStatus.PICKED_UP,
+          ParcelTrackingActorType.RIDER,
+          riderId,
+          parcelIds,
+          undefined,
+          parcelRepository,
         );
       }
 
-      // 2. Update original request with remaining parcels
-      pickup.estimated_parcels = remaining;
-      pickup.status = PickupRequestStatus.PENDING;
-      pickup.assigned_rider_id = null;
-      pickup.rider_assigned_at = null;
-      pickup.confirmed_at = null;
-
-      if (notes) {
-        pickup.comment = pickup.comment
-          ? `${pickup.comment}\nPartial pickup by rider: ${actualPickedCount} picked, ${remaining} remaining`
-          : `Partial pickup by rider: ${actualPickedCount} picked, ${remaining} remaining`;
-      }
-
-      await this.pickupRequestRepository.save(pickup);
-
       this.logger.log(
-        `Partial pickup: Created ${completedRequestCode} for ${actualPickedCount} parcels. ` +
-          `${pickup.request_code} now has ${remaining} remaining (PENDING).`,
+        `Pickup ${pickup.request_code} completed by rider ${riderId}. ` +
+          `Picked: ${actualPickedCount}, remaining: ${remaining}.`,
       );
-    } else {
-      // FULL PICKUP: Mark original as completed
-      pickup.status = PickupRequestStatus.PICKED_UP;
-      pickup.picked_up_at = new Date();
-      pickup.picked_up_count = actualPickedCount;
-      pickup.completed_by_rider_id = riderId; // Track who completed it
-      pickup.assigned_rider_id = null;
-      pickup.rider_assigned_at = null;
-      pickup.confirmed_at = null;
-
-      if (notes) {
-        pickup.comment = pickup.comment
-          ? `${pickup.comment}\nRider notes: ${notes}`
-          : `Rider notes: ${notes}`;
-      }
-
-      await this.pickupRequestRepository.save(pickup);
-      await this.updateParcelPickupLifecycle(
-        pickup.id,
-        ParcelStatus.PICKED_UP,
-        ParcelTrackingActorType.RIDER,
-        riderId,
-      );
-      completedPickup = pickup;
-
-      this.logger.log(
-        `Full pickup: ${pickup.request_code} completed by rider ${riderId}. ` +
-          `Picked: ${actualPickedCount}`,
-      );
-    }
-
-    return { pickup: completedPickup, remaining, pickedUp: actualPickedCount };
+      return { pickup: completedPickup, remaining, pickedUp: actualPickedCount };
+    });
   }
 
   /**
@@ -1657,6 +1849,13 @@ export class PickupRequestsService {
         }
 
         // Assign rider
+        await this.reconcileReceivedParcels(pickupId);
+        const reconciled = await this.pickupRequestRepository.findOneByOrFail({ id: pickupId });
+        if (reconciled.status !== PickupRequestStatus.PENDING) {
+          throw new BadRequestException('No parcels remain to collect for this pickup');
+        }
+        pickup.estimated_parcels = reconciled.estimated_parcels;
+        pickup.actual_parcels = reconciled.actual_parcels;
         pickup.assigned_rider_id = riderId;
         pickup.rider_assigned_at = new Date();
         pickup.status = PickupRequestStatus.CONFIRMED;

@@ -26,7 +26,9 @@ Role:
 - `limit`: Positive integer, optional. Default: `10`.
 - `status`: Merchant status, optional.
 - `district`: District filter, optional.
-- `search`: Merchant name, phone, email, or store name, optional.
+- `search`: Case insensitive partial match on merchant name, phone, email, or store name. Applied before pagination.
+
+The response reports the stored `is_advance_payment_disabled` value. New merchant accounts start with this flag set to `true` (Advance Payment is OFF).
 
 Example:
 
@@ -48,6 +50,7 @@ None.
       {
         "id": "merchant-uuid",
         "full_name": "Booklet Design BD",
+        "hub_name": "Dhanmondi Hub",
         "phone": "01800000000",
         "email": "merchant@example.com",
         "thana": "Dhanmondi",
@@ -84,6 +87,8 @@ None.
   "timestamp": "2026-09-23T00:00:00.000Z"
 }
 ```
+
+`hub_name` is the branch name of the hub assigned to the merchant's default store. If there is no default store, the oldest store is used. The value is `null` when the merchant has no store or the selected store has no assigned hub.
 
 ### Empty Success Response
 

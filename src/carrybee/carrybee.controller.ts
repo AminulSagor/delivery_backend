@@ -163,6 +163,9 @@ export class CarrybeeController {
     @CurrentUser() user: any,
   ) {
     const isAdmin = user.role === UserRole.ADMIN;
+    if (!isAdmin) {
+      await this.carrybeeService.assertHubThirdPartyEnabled(user.hubId);
+    }
     const result = await this.carrybeeService.assignParcelToCarrybee(
       parcelId,
       dto,
@@ -188,6 +191,9 @@ export class CarrybeeController {
     @CurrentUser() user: any,
   ) {
     const isAdmin = user.role === UserRole.ADMIN;
+    if (!isAdmin) {
+      await this.carrybeeService.assertHubThirdPartyEnabled(user.hubId);
+    }
     const result = await this.carrybeeService.assignParcelsToCarrybee(
       dto,
       isAdmin ? undefined : user.hubId,

@@ -4,10 +4,12 @@ import { getRepositoryToken } from '@nestjs/typeorm';
 import { Rider } from '../entities/rider.entity';
 import { Parcel } from '../../parcels/entities/parcel.entity';
 import { PickupRequest } from '../../pickup-requests/entities/pickup-request.entity';
-import { endOfDay, startOfDay } from 'date-fns';
+import { RiderSettlement } from '../../hubs/entities/rider-settlement.entity';
+import { getDhakaTodayRange } from '../../common/utils/dhaka-date.util';
 
 const mockRider = {
   id: 'rider-1',
+  hub_id: 'hub-1',
   fixed_salary: 1000,
   commission_per_delivery: 20,
   created_at: new Date('2025-01-15T08:00:00.000Z'),
@@ -18,9 +20,19 @@ const mockRiderRepo = {
 };
 
 const mockQueryBuilder = {
+  addSelect: jest.fn().mockReturnThis(),
   select: jest.fn().mockReturnThis(),
   where: jest.fn().mockReturnThis(),
   andWhere: jest.fn().mockReturnThis(),
+  leftJoin: jest.fn().mockReturnThis(),
+  subQuery: jest.fn().mockReturnThis(),
+  from: jest.fn().mockReturnThis(),
+  getQuery: jest.fn().mockReturnValue('(SELECT 1)'),
+  clone: jest.fn().mockReturnThis(),
+  skip: jest.fn().mockReturnThis(),
+  take: jest.fn().mockReturnThis(),
+  orderBy: jest.fn().mockReturnThis(),
+  getCount: jest.fn(),
   getRawOne: jest.fn(),
 };
 
@@ -46,6 +58,10 @@ describe('RiderFinanceService', () => {
         RiderFinanceService,
         { provide: getRepositoryToken(Rider), useValue: mockRiderRepo },
         { provide: getRepositoryToken(Parcel), useValue: mockParcelRepo },
+        {
+          provide: getRepositoryToken(RiderSettlement),
+          useValue: { findOne: jest.fn().mockResolvedValue({ new_due_amount: '100.25' }) },
+        },
         {
           provide: getRepositoryToken(PickupRequest),
           useValue: mockPickupRepo,
@@ -85,20 +101,11 @@ describe('RiderFinanceService', () => {
       mockParcelRepo.count.mockResolvedValueOnce(12); // pending deliveries today
       mockParcelRepo.count.mockResolvedValueOnce(2); // today's returned parcels
 
-      // Mock Detailed Counts
-      // order: delivered, partially, exchanged, paidReturn, returned, returnToMerchant
-      mockParcelRepo.count.mockResolvedValueOnce(10); // delivered
-      mockParcelRepo.count.mockResolvedValueOnce(2); // partially
-      mockParcelRepo.count.mockResolvedValueOnce(1); // exchanged
-      mockParcelRepo.count.mockResolvedValueOnce(0); // paidReturn
-      mockParcelRepo.count.mockResolvedValueOnce(3); // returned
-      mockParcelRepo.count.mockResolvedValueOnce(0); // returnToMerchant
-
-      // Mock Price Change Count
-      mockQueryBuilder.getRawOne.mockResolvedValueOnce({ priceChangeCount: 0 });
-
-      // Mock Pickup Count
-      mockQueryBuilder.getRawOne.mockResolvedValueOnce({ pickupCount: 15 });
+      // Counts in metric enum order, excluding pickup requests.
+      for (const count of [10, 2, 3, 0, 0, 1, 0]) {
+        mockQueryBuilder.getCount.mockResolvedValueOnce(count);
+      }
+      mockQueryBuilder.getRawOne.mockResolvedValueOnce({ total: 15 });
 
       const result = await service.getFinanceSummary('rider-1');
 
@@ -127,12 +134,13 @@ describe('RiderFinanceService', () => {
       expect(result.lifetime_cash_collection_30_days).toBe(5000);
       expect(result.cod_summary_today.total_collected_amount).toBe(1000);
       expect(result.cod_summary_today.total_pending).toBe(2000);
+      expect(result.cash_settlement_due).toBe(100.25);
       expect(result.summary.delivered).toBe(10);
       expect(result.summary.pickup).toBe(15);
       expect(result.summary.total_parcel).toBe(10 + 2 + 1 + 0 + 3 + 0 + 15); // 31
 
-      const expectedSummaryStart = startOfDay(new Date(mockRider.created_at));
-      const expectedSummaryEnd = endOfDay(new Date());
+      const expectedSummaryStart = getDhakaTodayRange(mockRider.created_at).start;
+      const expectedSummaryEnd = getDhakaTodayRange().end;
       expect(result.summary.date_range.start).toEqual(expectedSummaryStart);
       expect(result.summary.date_range.end).toEqual(expectedSummaryEnd);
     });

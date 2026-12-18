@@ -67,6 +67,21 @@ describe('MerchantService merchant-list summary', () => {
     const parcelRepository = {
       createQueryBuilder: jest.fn().mockReturnValue(parcelStatsQuery),
     };
+    const storeHubQuery = {
+      leftJoin: jest.fn().mockReturnThis(),
+      select: jest.fn().mockReturnThis(),
+      addSelect: jest.fn().mockReturnThis(),
+      distinctOn: jest.fn().mockReturnThis(),
+      where: jest.fn().mockReturnThis(),
+      orderBy: jest.fn().mockReturnThis(),
+      addOrderBy: jest.fn().mockReturnThis(),
+      getRawMany: jest.fn().mockResolvedValue([
+        { merchant_id: 'merchant-page', hub_name: 'Dhanmondi Hub' },
+      ]),
+    };
+    const storeRepository = {
+      createQueryBuilder: jest.fn().mockReturnValue(storeHubQuery),
+    };
 
     const service = new MerchantService(
       merchantRepository as any,
@@ -74,7 +89,7 @@ describe('MerchantService merchant-list summary', () => {
       {} as any,
       {} as any,
       {} as any,
-      {} as any,
+      storeRepository as any,
       parcelRepository as any,
       {} as any,
       {} as any,
@@ -85,6 +100,11 @@ describe('MerchantService merchant-list summary', () => {
     const result = await service.findAll({ page: 1, limit: 1 });
 
     expect(result.data).toEqual(currentPageMerchants);
+    expect(result.hubNames.get('merchant-page')).toBe('Dhanmondi Hub');
+    expect(storeHubQuery.where).toHaveBeenCalledWith(
+      'store.merchant_id IN (:...pageMerchantIds)',
+      { pageMerchantIds: ['merchant-page'] },
+    );
     expect(result.summary).toEqual({
       total_merchants: 2,
       top_merchant: {

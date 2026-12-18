@@ -31,6 +31,7 @@ All successful dashboard responses use this envelope:
 | Top cards, today's summary, quick actions, alerts | `GET` | `/admin/dashboard/overview` |
 | Parcel Flow chart | `GET` | `/admin/dashboard/parcel-flow` |
 | Pending Actions panel | `GET` | `/admin/dashboard/pending-actions` |
+| Rider Status panel | `GET` | `/admin/dashboard/rider-status` |
 | Earning Trends chart | `GET` | `/admin/dashboard/earning-trends` |
 | Summary for Lifetime Parcel | `GET` | `/admin/dashboard/lifetime-summary` |
 | HUB selector options (existing API) | `GET` | `/hubs?page=1&limit=100` |
@@ -444,6 +445,29 @@ Each `amount` is the sum of parcel `product_price` for that card. These cards in
 
 ---
 
+## 6. Rider Status
+
+```http
+GET /admin/dashboard/rider-status?status=on_duty&page=1&limit=50
+```
+
+The endpoint reads riders across all Hubs. An inactive rider is `leave`. An active rider is `on_duty` when at least one assigned parcel is in `ASSIGNED_TO_RIDER`, `OUT_FOR_DELIVERY`, `IN_TRANSIT` or `DELIVERY_RESCHEDULED`. An active rider with no such assignments is `break`.
+
+| Query parameter | Values and default |
+| --- | --- |
+| `status` | `all` (default), `on_duty`, `break`, `leave` |
+| `page` | Positive integer, defaults to `1` |
+| `limit` | Integer from `1` to `100`, defaults to `20` |
+| `search` | Case-insensitive match on rider name, phone or rider code |
+| `sortBy` | `created_at` (default), `full_name`, `status`, `assigned_parcels_count` |
+| `order` | `ASC` or `DESC` (default). Equal values are ordered by rider ID ascending. |
+
+Within the response envelope, `data` contains:
+
+- `counts` with `all`, `on_duty`, `break` and `leave` for all matching riders before the status filter.
+- `items` for the selected status and page. Each record includes `id`, `rider_code`, `name`, `phone`, `photo`, `bike_type`, `status`, `status_label`, `assigned_parcels_count`, `is_active` and `created_at`.
+- `pagination` with `total`, `page`, `limit`, `totalPages`, `hasNext` and `hasPrev` for the filtered result.
+
 ## Frontend loading sequence
 
 Recommended initial requests:
@@ -452,6 +476,8 @@ Recommended initial requests:
 1. GET /admin/dashboard/overview
 2. In parallel:
    GET /admin/dashboard/parcel-flow?range=today
+   GET /admin/dashboard/pending-actions
+   GET /admin/dashboard/rider-status?status=all&page=1&limit=50
    GET /admin/dashboard/earning-trends
    GET /admin/dashboard/lifetime-summary
 ```

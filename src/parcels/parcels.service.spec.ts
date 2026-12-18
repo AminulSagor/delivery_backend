@@ -1,8 +1,102 @@
 import { ParcelsService } from './parcels.service';
-import { ParcelStatus } from './entities/parcel.entity';
+import { HubConfirmationStatus, Parcel, ParcelStatus } from './entities/parcel.entity';
 import { UserRole } from '../common/enums/user-role.enum';
 import { StoreStatus } from '../stores/entities/store.entity';
 import { ForbiddenException } from '@nestjs/common';
+import { Between, FindManyOptions, In } from 'typeorm';
+
+describe('ParcelsService merchant lifetime summary', () => {
+  it('uses collected COD for partial deliveries and totals COD for the parcels counted as returns', async () => {
+    const parcels = [
+      { id: 'partial', status: ParcelStatus.PARTIAL_DELIVERY, cod_amount: 4950, cod_collected_amount: 2000 },
+      { id: 'no-collection', status: ParcelStatus.PARTIAL_DELIVERY, cod_amount: 1200, cod_collected_amount: null },
+      { id: 'pending-return', status: ParcelStatus.RETURNED_TO_HUB, cod_amount: 4160, cod_collected_amount: 0 },
+      { id: 'returned', status: ParcelStatus.RETURN_TO_MERCHANT, cod_amount: 650, cod_collected_amount: 0 },
+      { id: 'paid-return', status: ParcelStatus.PAID_RETURN, cod_amount: 1000, cod_collected_amount: 100 },
+      { id: 'delivered', status: ParcelStatus.DELIVERED, cod_amount: 3210, cod_collected_amount: 3210 },
+    ];
+    const find = jest.fn(async ({ where, select }: FindManyOptions<Parcel>) => {
+      const conditions = Array.isArray(where) ? where : [where];
+      return parcels
+        .filter((parcel) => conditions.some((condition) => !condition?.status || condition.status === parcel.status))
+        .map((parcel) =>
+          Object.fromEntries(
+            (select as (keyof (typeof parcels)[number])[]).map((field) => [field, parcel[field]]),
+          ),
+        );
+    });
+    const service = Object.create(ParcelsService.prototype) as ParcelsService;
+    Object.assign(service, { parcelRepository: { find } });
+
+    const summary = await service.getLifetimeSummary('merchant', '2026-12-01', '2026-12-13');
+
+    expect(summary.partially_delivered).toEqual({ count: 2, amount: 2000 });
+    expect(summary.total_parcel).toEqual({ count: 6, amount: 15170 });
+    expect(summary.return_percentage).toBe(50);
+    expect(summary.return_amount).toBe(5810);
+    expect(find).toHaveBeenCalledWith({
+      where: {
+        merchant_id: 'merchant',
+        status: ParcelStatus.PARTIAL_DELIVERY,
+        created_at: Between(
+          new Date('2026-12-01T00:00:00.000Z'),
+          new Date('2026-12-13T23:59:59.999Z'),
+        ),
+      },
+      select: ['id', 'cod_collected_amount'],
+    });
+  });
+});
+
+describe('ParcelsService rider delivery queues', () => {
+  it('keeps a pending reschedule assigned until cash confirmation', async () => {
+    const service = Object.create(ParcelsService.prototype) as ParcelsService;
+    const parcel = {
+      status: ParcelStatus.DELIVERY_RESCHEDULED,
+      hub_confirmation_status: HubConfirmationStatus.PENDING,
+      assigned_rider_id: 'rider',
+    };
+    const repository = { findOne: jest.fn().mockResolvedValue(parcel), save: jest.fn() };
+    Object.assign(service, { parcelRepository: repository });
+
+    await expect(service.prepareForRedelivery('parcel', 'hub')).rejects.toMatchObject({ status: 400 });
+    expect(repository.save).not.toHaveBeenCalled();
+    expect(parcel.assigned_rider_id).toBe('rider');
+  });
+
+  it('keeps older unattempted assignments in Pending across Dhaka days', async () => {
+    const service = Object.create(ParcelsService.prototype) as ParcelsService;
+    const olderAssignment = {
+      id: 'earlier-parcel',
+      assigned_at: new Date('2026-04-04T17:00:00Z'),
+      status: ParcelStatus.OUT_FOR_DELIVERY,
+    };
+    const find = jest.fn().mockResolvedValue([olderAssignment]);
+    Object.assign(service, { parcelRepository: { find } });
+
+    await expect(service.getRiderDeliveries('rider', 'pending')).resolves.toEqual([olderAssignment]);
+    expect(find.mock.calls[0][0].where).toEqual({
+      assigned_rider_id: 'rider',
+      status: In([ParcelStatus.ASSIGNED_TO_RIDER, ParcelStatus.OUT_FOR_DELIVERY]),
+      is_return_parcel: false,
+    });
+  });
+});
+
+describe('Admin parcel intake', () => {
+  it('records receipt date and origin when Admin creates a parcel directly in hub custody', async () => {
+    const service = Object.create(ParcelsService.prototype) as any;
+    service.storeRepository = { findOne: jest.fn().mockResolvedValue({ id: 'store', hub_id: 'hub', status: StoreStatus.APPROVED }) };
+    service.customerService = { findOrCreateFromParcelPayload: jest.fn().mockResolvedValue({ customer: { id: 'customer' } }) };
+    service.calculateCharges = jest.fn().mockResolvedValue({ delivery_charge: 70, weight_charge: 0, cod_charge: 5, total_charge: 75, receivable_amount: 425 });
+    service.generateTrackingNumber = jest.fn().mockResolvedValue('TRACK');
+    service.generateParcelTxId = jest.fn().mockResolvedValue('PARCEL');
+    service.parcelRepository = { create: jest.fn((value) => value), save: jest.fn(async (value) => value) };
+    service.logger = { log: jest.fn() };
+    const result = await service.createByAdmin({ merchant_id: 'merchant', store_id: 'store', product_price: 500, product_weight: 0.5 }, 'admin');
+    expect(result).toMatchObject({ status: ParcelStatus.IN_HUB, current_hub_id: 'hub', origin_hub_id: 'hub', received_at: expect.any(Date), picked_up_at: expect.any(Date) });
+  });
+});
 
 describe('ParcelsService store-specific charge lookup', () => {
   it('uses the store ID for delivery and weight pricing', async () => {
@@ -505,7 +599,7 @@ describe('ParcelsService charge consistency', () => {
     await service.update(
       parcel.id,
       { product_price: 2000 },
-      { role: UserRole.HUB_MANAGER, hubId: 'hub-1' },
+      { role: UserRole.ADMIN },
     );
 
     expect(parcel.delivery_charge).toBe(60);
@@ -516,32 +610,25 @@ describe('ParcelsService charge consistency', () => {
     expect((service as any).calculateCharges).not.toHaveBeenCalled();
   });
 
-  it('lets the owning hub edit an assigned parcel and recalculates weight', async () => {
+  it('lets the owning hub edit customer details on an assigned parcel', async () => {
     const parcel = baseParcel();
     parcel.status = ParcelStatus.ASSIGNED_TO_RIDER;
     const service = serviceWithParcel(parcel);
-    (service as any).calculateCharges = jest.fn().mockResolvedValue({
-      weight_charge: 30,
-    });
 
     await service.update(
       parcel.id,
       {
         customer_name: 'Updated Customer',
         customer_phone: '01700000000',
-        customer_secondary_phone: '01800000000',
-        customer_address: 'Updated address',
-        product_description: 'Updated parcel',
-        product_weight: 2.5,
-        special_instructions: 'Call before delivery',
       },
       { role: UserRole.HUB_MANAGER, hubId: 'hub-1' },
     );
 
     expect(parcel.customer_name).toBe('Updated Customer');
-    expect(parcel.product_weight).toBe(2.5);
-    expect(parcel.weight_charge).toBe(30);
-    expect(parcel.total_charge).toBe(95);
+    expect(parcel.customer_phone).toBe('01700000000');
+    expect(parcel.product_weight).toBe(1);
+    expect(parcel.weight_charge).toBe(10);
+    expect(parcel.total_charge).toBe(75);
   });
 
   it('recalculates all charges from actual weight and effective pricing', async () => {

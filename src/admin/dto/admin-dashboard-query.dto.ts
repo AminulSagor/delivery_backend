@@ -1,6 +1,7 @@
 import { Type } from 'class-transformer';
 import {
   IsEnum,
+  IsIn,
   IsInt,
   IsOptional,
   IsUUID,
@@ -8,6 +9,15 @@ import {
   Max,
   Min,
 } from 'class-validator';
+import { PaginationDto } from '../../common/dto/pagination.dto';
+import { RiderDashboardStatus } from '../../riders/rider-dashboard-status';
+
+export const ADMIN_DASHBOARD_RIDER_SORT_FIELDS = [
+  'created_at',
+  'full_name',
+  'status',
+  'assigned_parcels_count',
+] as const;
 
 const DATE_ONLY_PATTERN = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
 
@@ -45,6 +55,16 @@ export class AdminDashboardFlowQueryDto extends AdminDashboardOverviewQueryDto {
     message: 'end_date must use YYYY-MM-DD format',
   })
   end_date?: string;
+}
+
+export class AdminDashboardRiderQueryDto extends PaginationDto {
+  @IsOptional()
+  @IsEnum(RiderDashboardStatus)
+  status?: RiderDashboardStatus = RiderDashboardStatus.ALL;
+
+  @IsOptional()
+  @IsIn(ADMIN_DASHBOARD_RIDER_SORT_FIELDS)
+  sortBy?: (typeof ADMIN_DASHBOARD_RIDER_SORT_FIELDS)[number] = 'created_at';
 }
 
 export class AdminDashboardLifetimeQueryDto {

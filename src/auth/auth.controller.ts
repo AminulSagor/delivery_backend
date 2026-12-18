@@ -5,6 +5,7 @@ import {
   Body,
   UseGuards,
   Request,
+  Patch,
 } from '@nestjs/common';
 import { AuthService } from './auth.service';
 import { AuthLoginDto } from './dto/auth-login.dto';
@@ -17,6 +18,7 @@ import {
   ForgotPasswordDto,
   ResetPasswordDto,
 } from './dto/forgot-password.dto';
+import { UpdateOwnProfileDto } from './dto/update-own-profile.dto';
 
 @Controller('auth')
 @UseGuards(JwtAuthGuard)
@@ -52,6 +54,14 @@ export class AuthController {
       success: true,
       data: profile,
     };
+  }
+
+  @Patch('me')
+  async updateOwnProfile(
+    @Request() req,
+    @Body() dto: UpdateOwnProfileDto,
+  ) {
+    return this.authService.updateOwnProfile(req.user.userId, dto);
   }
 
   @Post('change-password')

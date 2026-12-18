@@ -276,7 +276,7 @@ export class PickupRequestsController {
    * Get assigned pickups (Rider)
    *
    * ?filter=pending  → CONFIRMED (need to pick up)
-   * ?filter=completed → PICKED_UP (done)
+   * ?filter=completed → rider-completed pickups waiting for Hub/Admin receipt
    */
   @Get('rider/my-pickups')
   @HttpCode(HttpStatus.OK)
@@ -310,11 +310,8 @@ export class PickupRequestsController {
   /**
    * Complete pickup with count (Rider)
    *
-   * Flow:
-   * - Rider specifies how many parcels picked up
-   * - Pickup count decrements automatically
-   * - If count = 0 → PICKED_UP (completed)
-   * - If count > 0 → PENDING (Hub Manager can reassign)
+   * A quantity report waits for Hub/Admin receipt to confirm parcel IDs.
+   * Zero collection releases the request for reassignment immediately.
    */
   @Patch(':id/rider/complete')
   @HttpCode(HttpStatus.OK)
@@ -333,13 +330,14 @@ export class PickupRequestsController {
       };
     }
 
-    const { pickup, remaining, pickedUp } =
+    const { pickup, remaining, pickedUp, awaitingReceipt } =
       await this.pickupRequestsService.riderCompletePickup(
         id,
         riderId,
         completeDto.picked_up_count,
         completeDto.notes,
         completeDto.parcel_ids,
+        completeDto.confirm_on_receipt,
       );
 
     return {
@@ -351,11 +349,15 @@ export class PickupRequestsController {
         picked_up: pickedUp,
         remaining_count: remaining,
         pickup_count: pickup.estimated_parcels,
+        awaiting_receipt: awaitingReceipt ?? false,
       },
-      message:
-        remaining > 0
-          ? `Picked ${pickedUp} parcel(s). ${remaining} remaining.`
-          : `Pickup completed. All ${pickedUp} parcel(s) picked up.`,
+      message: awaitingReceipt
+        ? `Reported ${pickedUp} parcel(s). Waiting for Hub/Admin to receive them.`
+        : pickedUp === 0
+          ? 'No parcels collected. The pickup is ready for reassignment.'
+          : remaining > 0
+            ? `Picked ${pickedUp} parcel(s). ${remaining} remaining.`
+            : `Pickup completed. All ${pickedUp} parcel(s) picked up.`,
     };
   }
 }

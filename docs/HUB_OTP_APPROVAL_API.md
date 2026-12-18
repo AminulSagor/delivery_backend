@@ -47,9 +47,10 @@ None.
       "expected_amount": 1200,
       "collected_amount": 1000,
       "difference": -200,
-      "request_reason": "Customer paid a lower amount",
+      "request_reason": "The merchant could not receive the OTP",
+      "attempt_reason": "Customer paid a lower amount",
       "requested_at": "2026-09-22T10:00:00.000Z",
-      "otp_sent_to": "CUSTOMER",
+      "otp_sent_to": "MERCHANT",
       "otp_phone": "017****0000",
       "otp_expires_at": "2026-09-22T10:05:00.000Z"
     }
@@ -88,12 +89,12 @@ Hub manager has no assigned hub (`403 Forbidden`):
 
 ### Business Rules
 
-- Only requests whose OTP-bypass status is `PENDING` are returned.
-- A hub manager receives requests associated with their hub through either the
-  parcel's current hub or the rider's assigned hub.
+- Only pending requests for active Rider assignments are returned.
+- A Hub Manager sees requests from the parcel's current Hub. The rider's Hub
+  determines scope when the parcel has no current Hub.
 - An administrator receives pending requests across all hubs.
 - Results are ordered by request time, newest first.
-- `rider_name`, `rider_phone`, `request_reason`, `otp_phone`, and
+- `rider_name`, `rider_phone`, `request_reason`, `attempt_reason`, `otp_phone`, and
   `otp_expires_at` can be `null`.
 - `otp_phone` is masked when returned.
 

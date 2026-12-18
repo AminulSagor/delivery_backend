@@ -51,7 +51,7 @@ import {
   DeliveryType,
   DeliveryTypeLabel,
 } from '../common/enums/delivery-type.enum';
-import { HubParcelQueryDto } from './dto/hub-parcel-query.dto';
+import { HubParcelQueryDto, HubTransferParcelQueryDto } from './dto/hub-parcel-query.dto';
 import { DeliveryOutcomeQueryDto } from './dto/delivery-outcome-query.dto';
 import {
   toHubListItem,
@@ -314,8 +314,7 @@ export class HubsController {
    * Get COD cleared parcels for a rider (Hub Manager)
    *
    * PURPOSE: View parcels ready for COD collection from rider
-   * Shows completed deliveries (DELIVERED, PARTIAL_DELIVERY, EXCHANGE)
-   * Only shows parcels where cod_cleared_at is NULL (before COD collection)
+   * confirmable_only=true limits results to rows eligible for confirmation.
    * Returns total collectable amount from all pending parcels
    *
    * Query Parameters:
@@ -364,12 +363,22 @@ export class HubsController {
         deliveryType: query.deliveryType,
         status: query.status,
         codStatus: query.codStatus,
+        confirmableOnly: query.confirmable_only === 'true',
       },
     );
+    const previousDue = query.confirmable_only === 'true'
+      ? await this.hubsService.getRiderCashDue(riderId.trim(), user.hubId)
+      : undefined;
 
     return {
       success: true,
-      data: result,
+      data: {
+        ...result,
+        summary: {
+          ...result.summary,
+          ...(previousDue !== undefined && { previous_due_amount: previousDue }),
+        },
+      },
       message: 'Cleared deliveries retrieved successfully',
     };
   }
@@ -476,8 +485,7 @@ export class HubsController {
   /**
    * Get return to merchant parcels (Hub Manager)
    *
-   * PURPOSE: View parcels with RETURN_TO_MERCHANT status
-   * These are original parcels that have been marked for return
+   * View the linked return journeys and their original parcel outcomes.
    */
   @Get('parcels/return-to-merchant')
   @Roles(UserRole.HUB_MANAGER, UserRole.ADMIN)
@@ -513,10 +521,7 @@ export class HubsController {
   }
 
   /**
-   * Mark parcel as RETURN_TO_MERCHANT (Hub Manager)
-   *
-   * Creates a NEW return parcel to track the return journey to merchant.
-   * Use this for delivery outcomes: RETURNED, PAID_RETURN, PARTIAL_DELIVERY, EXCHANGE
+   * Create a linked return parcel. The original delivery outcome is preserved.
    */
   @Patch('parcels/:id/return-to-merchant')
   @Roles(UserRole.HUB_MANAGER)
@@ -544,7 +549,7 @@ export class HubsController {
   }
 
   /**
-   * Bulk mark parcels as RETURN_TO_MERCHANT (Hub Manager)
+   * Bulk create linked return parcels (Hub Manager or Admin).
    *
    * Creates return parcels for each original parcel.
    * Request body: { "parcel_ids": ["uuid1", "uuid2", ...] }
@@ -880,6 +885,10 @@ export class HubsController {
     );
 
     const detail = toParcelDetail(parcel);
+    const tracking = await this.parcelsService.getTimeline(parcel, {
+      role: 'HUB',
+      hubId: user.hubId,
+    });
 
     const codAmount = Number(detail.cod_amount ?? 0);
     const deliveryCharge = Number(detail.delivery_charge ?? 0);
@@ -948,6 +957,7 @@ export class HubsController {
       data: {
         parcel_id: detail.id,
         tracking_number: detail.tracking_number,
+        tracking,
 
         merchant_info: {
           merchant_id: detail.merchant?.id ?? null,
@@ -977,6 +987,10 @@ export class HubsController {
 
         financial_summary: {
           cod_amount: codAmount,
+          cod_collected_amount:
+            detail.delivered_at || Number(detail.cod_collected_amount) > 0
+              ? Number(detail.cod_collected_amount ?? 0)
+              : null,
           delivery_charge: deliveryCharge,
           weight_charge: weightCharge,
           cod_charge: codCharge,
@@ -1084,7 +1098,7 @@ export class HubsController {
   }
 
   /**
-   * Get parcels awaiting receipt (PENDING/PICKED_UP)
+   * Get parcels awaiting receipt (PENDING, OUT_FOR_PICKUP, PICKED_UP).
    */
   @Get('parcels/received')
   @Roles(UserRole.HUB_MANAGER)
@@ -1145,7 +1159,7 @@ export class HubsController {
   }
 
   /**
-   * Bulk mark parcels as received (PENDING/PICKED_UP → IN_HUB)
+   * Bulk mark parcels awaiting receipt as IN_HUB.
    *
    * Accepts array of parcel IDs and returns result for each.
    * Request body: { "parcel_ids": ["uuid1", "uuid2", ...] }
@@ -1459,7 +1473,7 @@ export class HubsController {
   @HttpCode(HttpStatus.OK)
   async getIncomingParcels(
     @CurrentUser() user: any,
-    @Query() query: HubParcelQueryDto,
+    @Query() query: HubTransferParcelQueryDto,
   ) {
     const result = await this.parcelsService.getIncomingParcels(
       user.hubId,
@@ -1477,6 +1491,7 @@ export class HubsController {
       query.minAmount,
       query.maxAmount,
       query.deliveryType,
+      query.returnOnly === 'true',
     );
     return {
       success: true,
@@ -1550,7 +1565,7 @@ export class HubsController {
   @HttpCode(HttpStatus.OK)
   async getOutgoingParcels(
     @CurrentUser() user: any,
-    @Query() query: HubParcelQueryDto,
+    @Query() query: HubTransferParcelQueryDto,
   ) {
     const result = await this.parcelsService.getOutgoingParcels(
       user.hubId,
@@ -1568,6 +1583,7 @@ export class HubsController {
       query.minAmount,
       query.maxAmount,
       query.deliveryType,
+      query.returnOnly === undefined ? undefined : query.returnOnly === 'true',
     );
     return {
       success: true,
@@ -2013,24 +2029,23 @@ export class HubsController {
     @Body() dto: RecordSettlementDto,
     @CurrentUser() user: any,
   ) {
-    const settlement = await this.hubsService.recordSettlement(
-      riderId,
-      user.hubId,
+    const settlement = await this.hubsService.collectCashFromRider(
       user.hubManagerId,
-      dto.cash_received,
+      riderId,
+      { counted_amount: dto.cash_received, parcel_ids: dto.parcel_ids },
     );
     return {
       success: true,
       data: {
-        settlement_id: settlement.id,
+        settlement_id: settlement.settlement_id,
         rider_id: settlement.rider_id,
-        total_collected_amount: Number(settlement.total_collected_amount),
-        cash_received: Number(settlement.cash_received),
+        total_collected_amount: settlement.total_expected_amount,
+        cash_received: settlement.counted_amount,
         discrepancy_amount: Number(settlement.discrepancy_amount),
         previous_due_amount: Number(settlement.previous_due_amount),
         new_due_amount: Number(settlement.new_due_amount),
         settlement_status: settlement.settlement_status,
-        settled_at: settlement.settled_at,
+        settled_at: settlement.hub_confirmed_at,
       },
       message: 'Settlement recorded successfully',
     };

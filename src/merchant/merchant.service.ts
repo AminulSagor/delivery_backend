@@ -122,6 +122,7 @@ export class MerchantService {
     merchant.full_address = dto.full_address ?? dto.business_address ?? null;
     merchant.secondary_number = dto.secondary_number || null;
     merchant.status = MerchantStatus.PENDING;
+    merchant.is_advance_payment_disabled = true;
 
     await this.merchantRepository.save(merchant);
     console.log(
@@ -174,6 +175,7 @@ export class MerchantService {
     merchant.full_address = dto.full_address || dto.business_address;
     merchant.secondary_number = dto.secondary_number || null;
     merchant.status = MerchantStatus.APPROVED;
+    merchant.is_advance_payment_disabled = true;
     merchant.approved_at = new Date();
     merchant.approved_by = adminId;
 
@@ -332,6 +334,7 @@ export class MerchantService {
     page: number;
     limit: number;
     stats: Record<string, any>;
+    hubNames: Map<string, string | null>;
     summary: {
       total_merchants: number;
       top_merchant: {
@@ -377,6 +380,27 @@ export class MerchantService {
         .orderBy('merchant.created_at', 'DESC')
         .getManyAndCount(),
     ]);
+
+    const pageMerchantIds = data.map((merchant) => merchant.id);
+    const hubNames = new Map<string, string | null>();
+    if (pageMerchantIds.length > 0) {
+      const storeHubs = await this.storeRepo
+        .createQueryBuilder('store')
+        .leftJoin('store.hub', 'hub')
+        .select('store.merchant_id', 'merchant_id')
+        .addSelect('hub.branch_name', 'hub_name')
+        .distinctOn(['store.merchant_id'])
+        .where('store.merchant_id IN (:...pageMerchantIds)', { pageMerchantIds })
+        .orderBy('store.merchant_id', 'ASC')
+        .addOrderBy('store.is_default', 'DESC')
+        .addOrderBy('store.created_at', 'ASC')
+        .addOrderBy('store.id', 'ASC')
+        .getRawMany<{ merchant_id: string; hub_name: string | null }>();
+
+      for (const storeHub of storeHubs) {
+        hubNames.set(storeHub.merchant_id, storeHub.hub_name);
+      }
+    }
 
     const merchantIds = allFilteredMerchants.map((merchant) => merchant.id);
     let merchantParcelStats: Record<string, any> = {};
@@ -458,6 +482,7 @@ export class MerchantService {
       page,
       limit,
       stats: merchantParcelStats,
+      hubNames,
       summary: {
         total_merchants: total,
         top_merchant: topMerchant
@@ -1713,6 +1738,25 @@ export class MerchantService {
       throw new NotFoundException(`Merchant with ID ${id} not found`);
     }
 
+    const userUpdates: Partial<User> = {};
+    if (dto.full_name !== undefined) {
+      userUpdates.full_name = dto.full_name.trim();
+    }
+    if (dto.phone !== undefined && dto.phone !== merchant.user?.phone) {
+      const existingPhone = await this.usersService.findByPhone(dto.phone);
+      if (existingPhone && existingPhone.id !== merchant.user_id) {
+        throw new ConflictException('Phone number is already in use');
+      }
+      userUpdates.phone = dto.phone;
+    }
+    if (dto.email !== undefined && dto.email !== merchant.user?.email) {
+      const existingEmail = await this.usersService.findByEmail(dto.email);
+      if (existingEmail && existingEmail.id !== merchant.user_id) {
+        throw new ConflictException('Email address is already in use');
+      }
+      userUpdates.email = dto.email;
+    }
+
     // === Update basic merchant fields ===
     if (dto.fullAddress !== undefined) merchant.full_address = dto.fullAddress;
     if (dto.secondaryNumber !== undefined)
@@ -1721,6 +1765,12 @@ export class MerchantService {
     if (dto.district !== undefined) merchant.district = dto.district;
 
     await this.merchantRepository.save(merchant);
+    if (Object.keys(userUpdates).length > 0) {
+      merchant.user = await this.usersService.update(
+        merchant.user_id,
+        userUpdates,
+      );
+    }
 
     // === Update document fields in merchant_profiles ===
     if (
@@ -1804,6 +1854,49 @@ export class MerchantService {
       relations: ['verifier'],
       order: { is_default: 'DESC', created_at: 'ASC' },
     });
+  }
+
+  async getPendingPayoutMethods(page = 1, limit = 20) {
+    const [methods, total] = await this.payoutMethodRepository.findAndCount({
+      where: { status: PayoutMethodStatus.PENDING },
+      relations: { merchant: { user: true } },
+      order: { created_at: 'ASC', id: 'ASC' },
+      skip: (page - 1) * limit,
+      take: limit,
+    });
+
+    return {
+      items: methods.map((method) => {
+        const isBank = method.method_type === PayoutMethodType.BANK_ACCOUNT;
+        const isBkash = method.method_type === PayoutMethodType.BKASH;
+        const isNagad = method.method_type === PayoutMethodType.NAGAD;
+        return {
+          id: method.id,
+          merchant_id: method.merchant_id,
+          merchant_name: method.merchant?.user?.full_name ?? '',
+          merchant_phone: method.merchant?.user?.phone ?? '',
+          method_type: method.method_type,
+          updated_at: method.updated_at,
+          created_at: method.created_at,
+          bank_name: isBank ? method.bank_name : null,
+          branch_name: isBank ? method.branch_name : null,
+          district: isBank ? method.district : null,
+          routing_number: isBank ? method.routing_number : null,
+          account_holder: isBank
+            ? method.account_holder_name
+            : isBkash
+              ? method.bkash_account_holder_name
+              : isNagad ? method.nagad_account_holder_name : null,
+          account_number: isBank
+            ? method.account_number
+            : isBkash ? method.bkash_number : isNagad ? method.nagad_number : null,
+          account_type: isBkash
+            ? method.bkash_account_type
+            : isNagad ? method.nagad_account_type : null,
+        };
+      }),
+      pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
+    };
   }
 
   /**
@@ -1905,6 +1998,7 @@ export class MerchantService {
     merchantId: string,
     methodId: string,
     dto: UpdatePayoutMethodDto,
+    pendingOnly = false,
   ): Promise<MerchantPayoutMethod> {
     const method = await this.payoutMethodRepository.findOne({
       where: { id: methodId, merchant_id: merchantId },
@@ -1912,6 +2006,31 @@ export class MerchantService {
 
     if (!method) {
       throw new NotFoundException('Payout method not found');
+    }
+
+    if (pendingOnly) {
+      const filters = {
+        id: methodId,
+        merchant_id: merchantId,
+        status: PayoutMethodStatus.PENDING,
+      };
+      if (method.status !== PayoutMethodStatus.PENDING) {
+        throw new ConflictException(
+          'Verified payout details cannot be edited. Add a replacement method.',
+        );
+      }
+      if (Object.keys(dto).length > 0) {
+        const result = await this.payoutMethodRepository.update(filters, dto);
+        if (!result.affected) {
+          throw new ConflictException(
+            'The payout method is no longer pending. Reload payout settings.',
+          );
+        }
+      }
+      return this.payoutMethodRepository.findOneByOrFail({
+        id: methodId,
+        merchant_id: merchantId,
+      });
     }
 
     // Update fields based on method type
@@ -1950,7 +2069,35 @@ export class MerchantService {
   async verifyPayoutMethod(
     methodId: string,
     adminId: string,
+    expectedUpdatedAt?: string,
   ): Promise<MerchantPayoutMethod> {
+    if (expectedUpdatedAt !== undefined) {
+      return this.payoutMethodRepository.manager.transaction(async (manager) => {
+        const payouts = manager.getRepository(MerchantPayoutMethod);
+        const candidate = await payouts.findOneBy({ id: methodId });
+        if (!candidate) throw new NotFoundException('Payout method not found');
+
+        // Serialize reviews for a merchant before choosing a default method.
+        await manager.getRepository(Merchant).findOne({
+          where: { id: candidate.merchant_id },
+          lock: { mode: 'pessimistic_write' },
+        });
+        const method = await payouts.findOne({
+          where: { id: methodId },
+          lock: { mode: 'pessimistic_write' },
+        });
+        if (
+          !method ||
+          method.status !== PayoutMethodStatus.PENDING ||
+          method.updated_at.getTime() !== Date.parse(expectedUpdatedAt)
+        ) {
+          throw new ConflictException('The payout method changed. Review the current details before verifying.');
+        }
+
+        return this.saveVerifiedPayoutMethod(payouts, method, adminId);
+      });
+    }
+
     const method = await this.payoutMethodRepository.findOne({
       where: { id: methodId },
     });
@@ -1959,20 +2106,28 @@ export class MerchantService {
       throw new NotFoundException('Payout method not found');
     }
 
+    return this.saveVerifiedPayoutMethod(this.payoutMethodRepository, method, adminId);
+  }
+
+  private async saveVerifiedPayoutMethod(
+    repository: Repository<MerchantPayoutMethod>,
+    method: MerchantPayoutMethod,
+    adminId: string,
+  ) {
     method.status = PayoutMethodStatus.VERIFIED;
     method.verified_at = new Date();
     method.verified_by = adminId;
 
-    const saved = await this.payoutMethodRepository.save(method);
+    const saved = await repository.save(method);
 
     // If no default exists, set this as default
-    const hasDefault = await this.payoutMethodRepository.findOne({
+    const hasDefault = await repository.findOne({
       where: { merchant_id: method.merchant_id, is_default: true },
     });
 
     if (!hasDefault) {
       saved.is_default = true;
-      await this.payoutMethodRepository.save(saved);
+      await repository.save(saved);
     }
 
     return saved;

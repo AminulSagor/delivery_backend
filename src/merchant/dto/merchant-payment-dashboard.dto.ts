@@ -1,16 +1,43 @@
-import { IsOptional, IsString, IsDateString } from 'class-validator';
+import { Type } from 'class-transformer';
+import { IsDateString, IsIn, IsInt, IsOptional, IsString, IsUUID, Max, MaxLength, Min } from 'class-validator';
+import { ParcelStatus } from '../../parcels/entities/parcel.entity';
+import { InvoiceStatus } from '../entities/merchant-invoice.entity';
 
 /**
  * Query DTO for payment history
  */
 export class PaymentHistoryQueryDto {
   @IsOptional()
-  @IsString()
-  page?: string;
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  page?: number = 1;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  limit?: number = 10;
+
+  @IsOptional()
+  @IsUUID()
+  merchant_id?: string;
 
   @IsOptional()
   @IsString()
-  limit?: string;
+  @MaxLength(50)
+  invoiceId?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  parcelId?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(25)
+  customerPhone?: string;
 
   @IsOptional()
   @IsDateString()
@@ -21,8 +48,8 @@ export class PaymentHistoryQueryDto {
   to_date?: string;
 
   @IsOptional()
-  @IsString()
-  status?: 'PAID' | 'UNPAID' | 'PROCESSING';
+  @IsIn([...Object.values(InvoiceStatus), ...Object.values(ParcelStatus)])
+  status?: InvoiceStatus | ParcelStatus;
 }
 
 /**

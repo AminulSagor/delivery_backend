@@ -5,6 +5,8 @@ export interface ParcelFinancialBreakdown {
   parcel_id: string;
   parcel_tx_id: string | null;
   tracking_number: string;
+  merchant_order_id: string | null;
+  is_return_parcel: boolean;
   status: string;
   cod_amount: number;
   cod_collected: number;
@@ -56,18 +58,25 @@ export class InvoiceCalculationService {
    * Calculate detailed breakdown for a single parcel
    */
   calculateParcelBreakdown(parcel: Parcel): ParcelFinancialBreakdown {
+    const codCollected = Number(parcel.cod_collected_amount) || 0;
+    const deliveryCharge = Number(parcel.total_charge) || 0;
+    const returnCharge = Number(parcel.return_charge) || 0;
     return {
       parcel_id: parcel.id,
       parcel_tx_id: parcel.parcel_tx_id || null,
       tracking_number: parcel.tracking_number,
+      merchant_order_id: parcel.merchant_order_id || null,
+      is_return_parcel: parcel.is_return_parcel,
       status: parcel.status,
       cod_amount: Number(parcel.cod_amount) || 0,
-      cod_collected: Number(parcel.cod_collected_amount) || 0,
-      delivery_charge: Number(parcel.total_charge) || 0,
-      return_charge: Number(parcel.return_charge) || 0,
+      cod_collected: codCollected,
+      delivery_charge: deliveryCharge,
+      return_charge: returnCharge,
       delivery_charge_applicable: parcel.delivery_charge_applicable,
       return_charge_applicable: parcel.return_charge_applicable,
-      net_payable: this.calculateParcelPayable(parcel),
+      net_payable: codCollected -
+        (parcel.delivery_charge_applicable ? deliveryCharge : 0) -
+        (parcel.return_charge_applicable ? returnCharge : 0),
     };
   }
 
@@ -97,7 +106,9 @@ export class InvoiceCalculationService {
       // Count by status
       if (parcel.status === 'DELIVERED') totals.delivered_count++;
       if (parcel.status === 'PARTIAL_DELIVERY') totals.partial_delivery_count++;
-      if (parcel.status === 'RETURNED') totals.returned_count++;
+      if (['RETURNED', 'RETURNED_TO_HUB', 'RETURN_TO_MERCHANT'].includes(parcel.status)) {
+        totals.returned_count++;
+      }
       if (parcel.status === 'PAID_RETURN') totals.paid_return_count++;
 
       // Sum amounts

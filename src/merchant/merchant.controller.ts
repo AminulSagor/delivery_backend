@@ -10,6 +10,8 @@ import {
   UseGuards,
   Request,
   ForbiddenException,
+  NotFoundException,
+  ParseUUIDPipe,
 } from '@nestjs/common';
 import { MerchantService } from './merchant.service';
 import { MerchantSignupDto } from './dto/create-merchant.dto';
@@ -28,6 +30,7 @@ import {
   toMerchantDetail,
   toMerchantDetailFull,
 } from '../common/interfaces/responses.interface';
+import { JwtPayload } from '../common/interfaces/jwt-payload.interface';
 import { GetUploadUrlDto } from 'src/upload/dto/get-upload-url.dto';
 import { S3Service } from 'src/upload/s3-upload.service';
 import {
@@ -43,6 +46,8 @@ import { MerchantOverviewQueryDto } from './dto/merchant-overview.dto';
 import { MerchantDashboardQueryDto } from './dto/merchant-dashboard-query.dto';
 import { MerchantDeliveryPerformanceQueryDto } from './dto/merchant-delivery-performance-query.dto';
 import { UpdateAdvancePaymentToggleDto } from './dto/update-advance-payment-toggle.dto';
+import { PaginationDto } from '../common/dto/pagination.dto';
+import { VerifyPayoutMethodDto } from './dto/verify-payout-method.dto';
 
 @Controller('merchants')
 @UseGuards(JwtAuthGuard, RolesGuard)
@@ -91,9 +96,11 @@ export class MerchantController {
       limit: limit ? parseInt(limit, 10) : undefined,
     });
     return {
-      merchants: result.data.map((merchant) =>
-        toMerchantListItem(merchant, result.stats?.[merchant.id]),
-      ),
+      merchants: result.data.map((merchant) => ({
+        ...toMerchantListItem(merchant, result.stats?.[merchant.id]),
+        merchant_user_id: merchant.merchant_user_id,
+        hub_name: result.hubNames.get(merchant.id) ?? null,
+      })),
       pagination: {
         total: result.total,
         page: result.page,
@@ -303,7 +310,18 @@ export class MerchantController {
 
   @Roles(UserRole.ADMIN, UserRole.MERCHANT)
   @Patch(':id')
-  async update(@Param('id') id: string, @Body() updateDto: UpdateMerchantDto) {
+  async update(
+    @Param('id') id: string,
+    @Body() updateDto: UpdateMerchantDto,
+    @Request() req: { user: JwtPayload },
+  ) {
+    if (
+      req.user.role === UserRole.MERCHANT &&
+      req.user.merchantId !== id
+    ) {
+      throw new NotFoundException('Merchant not found');
+    }
+
     const merchant = await this.merchantService.update(id, updateDto);
     return {
       id: merchant.id,
@@ -500,6 +518,7 @@ export class MerchantController {
       user.merchantId,
       methodId,
       dto,
+      true,
     );
 
     return {
@@ -572,18 +591,32 @@ export class MerchantController {
 
   // ===== ADMIN PAYOUT ENDPOINTS =====
 
+  @Get('payout-methods/pending')
+  @Roles(UserRole.ADMIN)
+  async getPendingPayoutMethods(@Query() query: PaginationDto) {
+    return {
+      success: true,
+      data: await this.merchantService.getPendingPayoutMethods(
+        query.page,
+        query.limit,
+      ),
+    };
+  }
+
   /**
    * Verify payout method (Admin only)
    */
   @Patch('payout-methods/:id/verify')
   @Roles(UserRole.ADMIN)
   async verifyPayoutMethod(
-    @Param('id') methodId: string,
+    @Param('id', ParseUUIDPipe) methodId: string,
     @CurrentUser() user: any,
+    @Body() dto?: VerifyPayoutMethodDto,
   ) {
     const method = await this.merchantService.verifyPayoutMethod(
       methodId,
       user.userId,
+      dto?.expected_updated_at,
     );
 
     return {
