@@ -24,11 +24,20 @@ import {
   PaginationMeta,
 } from '../common/dto/pagination.dto';
 import {
+  CodStatus,
+  HubConfirmationStatus,
   Parcel,
   ParcelIssueType,
   ParcelStatus,
   PaymentStatus,
 } from './entities/parcel.entity';
+import {
+  canConfirmRiderCash,
+  expectedRiderCash,
+  riderCashAction,
+  riderCashConfirmationCondition,
+  riderCashStatuses,
+} from './rider-cash-confirmation';
 import { FinancialStatus } from '../common/enums/financial-status.enum';
 import { CreateParcelDto } from './dto/create-parcel.dto';
 import { AdminCreateParcelDto } from './dto/admin-create-parcel.dto';
@@ -65,6 +74,15 @@ import { getDhakaTodayRange } from '../common/utils/dhaka-date.util';
 import { ParcelQueryService } from './services/parcel-query.service';
 import { ParcelQueryDto } from './dto/parcel-query.dto';
 import { RiderParcelSummaryQueryDto } from '../riders/dto/rider-parcel-summary-query.dto';
+import { PARCEL_RECEIPT_STATUSES } from './parcel-receipt-statuses';
+import {
+  MERCHANT_ACTIVE_PARCEL_STATUSES,
+  MerchantActiveParcelStatus,
+} from './merchant-active-parcel-statuses';
+import {
+  RETURN_TO_MERCHANT_SOURCE_STATUSES,
+  UNPROCESSED_DELIVERY_OUTCOMES,
+} from './parcel-return-statuses';
 
 // --- EXPORTED TYPES (Required for Controller) ---
 export interface ParcelCreationResult {
@@ -135,6 +153,7 @@ interface ParcelListFilterOptions {
   maxAmount?: number;
   deliveryType?: DeliveryType;
   paymentStatus?: PaymentStatus;
+  includeLinkedReturnInSearch?: boolean;
 }
 import { User } from '../users/entities/user.entity';
 import { ParcelReportQueryDto } from 'src/hubs/dto/parcel-report-query.dto';
@@ -153,12 +172,15 @@ import {
   SmsPreferenceRecipient,
 } from '../admin/entities/sms-preference.entity';
 import { ParcelTrackingService } from './services/parcel-tracking.service';
+import type { TimelineAudience } from './parcel-timeline';
+import { ParcelTrackingEvent } from './entities/parcel-tracking-event.entity';
 import {
   ParcelTrackingActorType,
   ParcelTrackingEventType,
 } from './parcel-tracking.types';
 
 type ParcelStatusFilter = ParcelStatus | 'ACTIVE';
+
 
 @Injectable()
 export class ParcelsService {
@@ -584,7 +606,7 @@ export class ParcelsService {
 
   /**
    * Get lifetime parcel summary for merchant
-   * Shows count and total COD amount for each status category (all time)
+   * Shows counts and COD totals, using collected COD for partial deliveries.
    */
   async getLifetimeSummary(
     merchantId: string,
@@ -598,6 +620,7 @@ export class ParcelsService {
     exchange: { count: number; amount: number };
     pending_delivery: { count: number; amount: number };
     return_percentage: number;
+    return_amount: number;
     pending_return: { count: number; amount: number };
     return_to_merchant: { count: number; amount: number };
   }> {
@@ -605,16 +628,17 @@ export class ParcelsService {
 
     const calculateStats = async (
       whereCondition: FindOptionsWhere<Parcel> | FindOptionsWhere<Parcel>[],
+      amountField: 'cod_amount' | 'cod_collected_amount' = 'cod_amount',
     ): Promise<{ count: number; amount: number }> => {
       const parcels = await this.parcelRepository.find({
         where: whereCondition,
-        select: ['id', 'cod_amount'],
+        select: ['id', amountField],
       });
 
       return {
         count: parcels.length,
         amount: parcels.reduce(
-          (sum, parcel) => sum + (Number(parcel.cod_amount) || 0),
+          (sum, parcel) => sum + (Number(parcel[amountField]) || 0),
           0,
         ),
       };
@@ -650,6 +674,7 @@ export class ParcelsService {
         },
         dateRange,
       ),
+      'cod_collected_amount',
     );
 
     // 4. Paid Return
@@ -751,7 +776,7 @@ export class ParcelsService {
       ),
     );
 
-    // 9. Return Percentage
+    // 9. Return totals and percentage
     //
     // Returned outcomes include:
     // - RETURNED
@@ -760,7 +785,7 @@ export class ParcelsService {
     // - PAID_RETURN
     //
     // Percentage = returned parcels / total parcels * 100
-    const returnedForPercentage = await calculateStats(
+    const returned = await calculateStats(
       this.applyCreatedAtDateRange(
         [
           {
@@ -787,9 +812,7 @@ export class ParcelsService {
     const returnPercentage =
       totalParcel.count > 0
         ? Number(
-            ((returnedForPercentage.count / totalParcel.count) * 100).toFixed(
-              2,
-            ),
+            ((returned.count / totalParcel.count) * 100).toFixed(2),
           )
         : 0;
 
@@ -801,6 +824,7 @@ export class ParcelsService {
       exchange,
       pending_delivery: pendingDelivery,
       return_percentage: returnPercentage,
+      return_amount: returned.amount,
       pending_return: pendingReturn,
       return_to_merchant: returnToMerchant,
     };
@@ -1287,6 +1311,31 @@ export class ParcelsService {
       total_charge: totalCharge,
       receivable_amount: receivableAmount,
     };
+  }
+
+  async previewEntryCharges(
+    dto: CalculateTotalPricingDto,
+    actor: { role: UserRole; merchantId?: string | null; hubId?: string | null },
+  ) {
+    const store = await this.storeRepository.findOne({ where: { id: dto.store_id } });
+    if (!store || store.status !== StoreStatus.APPROVED) {
+      throw new NotFoundException('Approved store not found');
+    }
+    if (
+      (actor.role === UserRole.MERCHANT && (!actor.merchantId || store.merchant_id !== actor.merchantId)) ||
+      (actor.role === UserRole.HUB_MANAGER && (!actor.hubId || store.hub_id !== actor.hubId)) ||
+      ![UserRole.MERCHANT, UserRole.HUB_MANAGER, UserRole.ADMIN].includes(actor.role)
+    ) {
+      throw new ForbiddenException('Store is not available for this account');
+    }
+    const codAmount = dto.cod_amount ?? 0;
+    return this.calculateCharges(
+      dto.store_id,
+      dto.delivery_coverage_area_id,
+      dto.weight ?? 0.5,
+      codAmount > 0,
+      codAmount,
+    );
   }
 
   /**
@@ -1963,6 +2012,9 @@ export class ParcelsService {
         // --- KEY DIFFERENCES FOR ADMIN ---
         status: ParcelStatus.IN_HUB, // Set to IN_HUB immediately for Admin Receive
         current_hub_id: hub_id,
+        origin_hub_id: hub_id,
+        received_at: new Date(),
+        picked_up_at: new Date(),
         // ---------------------------------
 
         pickup_request_id: null,
@@ -2071,6 +2123,7 @@ export class ParcelsService {
     minAmount?: number,
     maxAmount?: number,
     deliveryType?: DeliveryType,
+    activeStatus?: MerchantActiveParcelStatus,
   ): Promise<PaginatedResponse<Parcel>> {
     try {
       if (!merchantId) {
@@ -2098,8 +2151,14 @@ export class ParcelsService {
 
       if (status === 'ACTIVE') {
         queryBuilder.andWhere('parcel.status IN (:...activeStatuses)', {
-          activeStatuses: this.activeParcelStatuses,
+          activeStatuses: MERCHANT_ACTIVE_PARCEL_STATUSES,
         });
+        queryBuilder.andWhere('parcel.is_return_parcel IS NOT TRUE');
+        if (activeStatus) {
+          queryBuilder.andWhere('parcel.status = :activeStatus', {
+            activeStatus,
+          });
+        }
       } else if (status) {
         queryBuilder.andWhere('parcel.status = :status', { status });
       }
@@ -2199,6 +2258,10 @@ export class ParcelsService {
         'Failed to retrieve parcels. Please try again.',
       );
     }
+  }
+
+  getTimeline(parcel: Parcel, audience: TimelineAudience) {
+    return this.parcelTrackingService.timelineFor(parcel, audience);
   }
 
   async findOneByTrackingNumber(trackingNumber: string): Promise<Parcel> {
@@ -2851,7 +2914,7 @@ export class ParcelsService {
         queryBuilder.andWhere('parcel.status = :status', { status });
       } else if (isReceiptQueue) {
         queryBuilder.andWhere('parcel.status IN (:...defaultStatuses)', {
-          defaultStatuses: [ParcelStatus.PENDING, ParcelStatus.PICKED_UP],
+          defaultStatuses: PARCEL_RECEIPT_STATUSES,
         });
       }
 
@@ -3104,8 +3167,16 @@ export class ParcelsService {
     return { items, pagination };
   }
 
+  private async saveParcelReceipt(parcel: Parcel): Promise<void> {
+    if (parcel.pickup_request_id) {
+      await this.pickupRequestsService.saveLinkedParcelReceipt(parcel);
+      return;
+    }
+    await this.parcelRepository.save(parcel);
+  }
+
   /**
-   * Mark parcel as received by hub (PENDING/PICKED_UP → IN_HUB)
+   * Mark a parcel awaiting receipt as IN_HUB.
    */
   async markAsReceived(parcelId: string, hubId: string): Promise<Parcel> {
     try {
@@ -3123,12 +3194,7 @@ export class ParcelsService {
         throw new ForbiddenException('This parcel does not belong to your hub');
       }
 
-      // Only allow marking as received if status is PENDING or PICKED_UP
-      if (
-        parcel.status !== ParcelStatus.PENDING &&
-        parcel.status !== ParcelStatus.OUT_FOR_PICKUP &&
-        parcel.status !== ParcelStatus.PICKED_UP
-      ) {
+      if (!PARCEL_RECEIPT_STATUSES.includes(parcel.status)) {
         throw new BadRequestException(
           `Cannot mark parcel as received. Current status: ${parcel.status}`,
         );
@@ -3144,7 +3210,7 @@ export class ParcelsService {
         parcel.origin_hub_id = hubId;
       }
 
-      await this.parcelRepository.save(parcel);
+      await this.saveParcelReceipt(parcel);
 
       this.logger.log(
         `[PARCEL RECEIVED] Parcel ${parcel.tracking_number} marked as received by hub ${hubId}`,
@@ -3316,12 +3382,7 @@ export class ParcelsService {
           continue;
         }
 
-        // Only allow marking as received if status is PENDING or PICKED_UP
-        if (
-          parcel.status !== ParcelStatus.PENDING &&
-          parcel.status !== ParcelStatus.OUT_FOR_PICKUP &&
-          parcel.status !== ParcelStatus.PICKED_UP
-        ) {
+        if (!PARCEL_RECEIPT_STATUSES.includes(parcel.status)) {
           results.push({
             parcel_id: parcelId,
             parcel_tx_id: parcel.parcel_tx_id,
@@ -3365,7 +3426,7 @@ export class ParcelsService {
           parcel.origin_hub_id = hubId;
         }
 
-        await this.parcelRepository.save(parcel);
+        await this.saveParcelReceipt(parcel);
 
         // Attempt auto-assignment to Carrybee if configured
         let assignmentAttempted = false;
@@ -3589,8 +3650,31 @@ export class ParcelsService {
     let transferred = 0;
     let failed = 0;
 
+    const notifications: Parcel[] = [];
     try {
-      for (const parcel of parcels) {
+      const locked = new Map<string, Parcel>();
+      for (const id of [...new Set(parcels.map(({ id }) => id))].sort()) {
+        const parcel = await queryRunner.manager.findOne(Parcel, {
+          where: { id },
+          lock: { mode: 'pessimistic_write' },
+        });
+        if (parcel) locked.set(id, parcel);
+      }
+      for (const candidate of parcels) {
+        const parcel = locked.get(candidate.id);
+        if (!parcel || parcel.status !== ParcelStatus.ASSIGNED_TO_RIDER ||
+            !parcel.assigned_rider_id || !source_rider_ids.includes(parcel.assigned_rider_id) ||
+            parcel.assigned_rider_id === targetRider.id) {
+          results.push({
+            parcel_id: candidate.id,
+            parcel_tx_id: candidate.parcel_tx_id,
+            tracking_number: candidate.tracking_number,
+            success: false,
+            error: 'Parcel is no longer eligible for rider transfer',
+          });
+          failed++;
+          continue;
+        }
         try {
           // Ensure parcel is in hub (for hub managers)
           if (!bypassHubCheck && parcel.current_hub_id !== hubId) {
@@ -3651,11 +3735,7 @@ export class ParcelsService {
             `[BULK TRANSFER] Parcel: ${parcel.tracking_number}, From Riders: ${source_rider_ids.join(',')}, To: ${targetRider.user?.full_name || targetRider.id}`,
           );
 
-          // Notify rider via SMS
-          await this.sendAssignForRiderSms(
-            updatedParcel || parcel,
-            targetRider,
-          );
+          notifications.push(updatedParcel || parcel);
         } catch (err: any) {
           results.push({
             parcel_id: parcel.id,
@@ -3674,6 +3754,10 @@ export class ParcelsService {
       throw err;
     } finally {
       await queryRunner.release();
+    }
+
+    for (const parcel of notifications) {
+      await this.sendAssignForRiderSms(parcel, targetRider);
     }
 
     return { total: parcels.length, transferred, failed, results };
@@ -3697,39 +3781,19 @@ export class ParcelsService {
       if (!parcel)
         throw new NotFoundException(`Parcel with ID ${id} not found`);
 
-      const merchantEditableStatuses = [
-        ParcelStatus.PENDING,
-        ParcelStatus.PICKED_UP,
-        ParcelStatus.OUT_FOR_PICKUP,
-        ParcelStatus.IN_TRANSIT,
-      ];
+      const merchantEditableStatuses = [ParcelStatus.PENDING];
 
-      const hubAdminEditableStatuses = [
-        ParcelStatus.PENDING,
-        ParcelStatus.PICKED_UP,
-        ParcelStatus.OUT_FOR_PICKUP,
-        ParcelStatus.IN_TRANSIT,
-        ParcelStatus.IN_HUB,
-        ParcelStatus.ASSIGNED_TO_RIDER,
-        ParcelStatus.ASSIGNED_TO_THIRD_PARTY,
-      ];
-
-      const hubManagerPostReceiveEditableStatuses = [
-        ParcelStatus.IN_HUB,
-        ParcelStatus.ASSIGNED_TO_RIDER,
-        ParcelStatus.ASSIGNED_TO_THIRD_PARTY,
+      const completedParcelStatuses = [
+        ParcelStatus.DELIVERED,
+        ParcelStatus.EXCHANGE,
+        ParcelStatus.PAID_RETURN,
+        ParcelStatus.PARTIAL_DELIVERY,
       ];
 
       const hubManagerAllowedUpdateFields = [
         'customer_name',
         'customer_phone',
-        'customer_secondary_phone',
         'customer_address',
-        'delivery_coverage_area_id',
-        'product_description',
-        'product_price',
-        'product_weight',
-        'special_instructions',
       ];
 
       if (actor.role === UserRole.MERCHANT) {
@@ -3741,7 +3805,7 @@ export class ParcelsService {
 
         if (!merchantEditableStatuses.includes(parcel.status)) {
           throw new BadRequestException(
-            `Merchant can edit only before hub receives parcel. Current status: ${parcel.status}`,
+            `Merchant can edit only pending parcels. Current status: ${parcel.status}`,
           );
         }
       } else if (actor.role === UserRole.HUB_MANAGER) {
@@ -3770,9 +3834,9 @@ export class ParcelsService {
           );
         }
 
-        if (!hubAdminEditableStatuses.includes(parcelWithStore.status)) {
+        if (completedParcelStatuses.includes(parcelWithStore.status)) {
           throw new BadRequestException(
-            `Hub/Admin can edit only before rider starts delivery. Current status: ${parcelWithStore.status}`,
+            `Hub manager cannot edit a completed parcel. Current status: ${parcelWithStore.status}`,
           );
         }
 
@@ -3794,25 +3858,40 @@ export class ParcelsService {
           );
         }
 
-        if (
-          !hubManagerPostReceiveEditableStatuses.includes(
-            parcelWithStore.status,
-          )
-        ) {
-          throw new BadRequestException(
-            `Hub manager can edit a parcel only while it is IN_HUB, ASSIGNED_TO_RIDER, or ASSIGNED_TO_THIRD_PARTY. Current status: ${parcelWithStore.status}`,
-          );
-        }
       } else if (actor.role === UserRole.ADMIN) {
-        if (!hubAdminEditableStatuses.includes(parcel.status)) {
+        if (completedParcelStatuses.includes(parcel.status)) {
           throw new BadRequestException(
-            `Hub/Admin can edit only before rider starts delivery. Current status: ${parcel.status}`,
+            `Admin cannot edit a completed parcel. Current status: ${parcel.status}`,
           );
         }
       } else {
         throw new ForbiddenException(
           'You do not have permission to update this parcel',
         );
+      }
+
+      if (
+        updateParcelDto.customer_address?.trim() &&
+        updateParcelDto.customer_address.trim() !== parcel.customer_address &&
+        !updateParcelDto.delivery_coverage_area_id
+      ) {
+        const prediction = await this.coverageAreasService.suggestArea({
+          address: updateParcelDto.customer_address.trim(),
+        });
+        if (!prediction?.coverage_area_uuid) {
+          throw new BadRequestException(
+            'Could not determine city, zone and area from this address. Add more location detail.',
+          );
+        }
+        updateParcelDto.delivery_coverage_area_id =
+          prediction.coverage_area_uuid;
+        updateParcelDto.delivery_area = [
+          prediction.city,
+          prediction.zone,
+          prediction.area,
+        ]
+          .filter(Boolean)
+          .join(' > ');
       }
 
       if (updateParcelDto.customer_phone) {
@@ -3984,8 +4063,7 @@ export class ParcelsService {
 
   async remove(
     id: string,
-    merchantId: string,
-    isAdmin: boolean = false,
+    actor: { role: UserRole; merchantId?: string | null; hubId?: string | null },
   ): Promise<{ message: string }> {
     try {
       const uuidRegex =
@@ -3995,14 +4073,30 @@ export class ParcelsService {
       const parcel = await this.parcelRepository.findOne({ where: { id } });
       if (!parcel)
         throw new NotFoundException(`Parcel with ID ${id} not found`);
-      // merchant_id references merchants table, so compare with merchantId from JWT
-      if (!isAdmin && parcel.merchant_id !== merchantId)
+      if (actor.role === UserRole.MERCHANT && parcel.merchant_id !== actor.merchantId)
         throw new ForbiddenException(
           'You do not have permission to delete this parcel',
         );
+      if (actor.role === UserRole.HUB_MANAGER) {
+        const store = parcel.store_id
+          ? await this.storeRepository.findOne({ where: { id: parcel.store_id } })
+          : null;
+        if (!actor.hubId || (parcel.current_hub_id !== actor.hubId &&
+          !(parcel.current_hub_id === null && store?.hub_id === actor.hubId))) {
+          throw new ForbiddenException('This parcel does not belong to your hub');
+        }
+      }
+      if (actor.role === UserRole.MERCHANT && parcel.status !== ParcelStatus.PENDING)
+        throw new BadRequestException(
+          `Merchant can delete only pending parcels. Current status: ${parcel.status}`,
+        );
+      if (![UserRole.MERCHANT, UserRole.HUB_MANAGER, UserRole.ADMIN].includes(actor.role))
+        throw new ForbiddenException('You do not have permission to delete this parcel');
       if (
         parcel.status === ParcelStatus.DELIVERED ||
-        parcel.status === ParcelStatus.IN_TRANSIT
+        parcel.status === ParcelStatus.EXCHANGE ||
+        parcel.status === ParcelStatus.PAID_RETURN ||
+        parcel.status === ParcelStatus.PARTIAL_DELIVERY
       )
         throw new BadRequestException(
           `Cannot delete parcel with status: ${parcel.status}. Please contact support.`,
@@ -4019,7 +4113,7 @@ export class ParcelsService {
         );
       }
       this.logger.log(
-        `[PARCEL DELETED] ID: ${id}, Tracking: ${parcel.tracking_number}, Merchant: ${merchantId}`,
+        `[PARCEL DELETED] ID: ${id}, Tracking: ${parcel.tracking_number}, Role: ${actor.role}`,
       );
       return {
         message: `Parcel ${parcel.tracking_number} has been successfully deleted`,
@@ -4197,6 +4291,10 @@ export class ParcelsService {
     if (!bypassHubCheck && rider.hub_id !== hubId) {
       throw new BadRequestException('Rider must belong to your hub');
     }
+    if (parcel.is_return_parcel &&
+        (!parcel.current_hub_id || parcel.current_hub_id !== rider.hub_id)) {
+      throw new BadRequestException('Select a rider from the return parcel’s current hub');
+    }
 
     // Assign parcel to rider. Reschedule attempts are counted by hub confirmation,
     // never by assignment or reassignment.
@@ -4360,6 +4458,18 @@ export class ParcelsService {
         }
 
         // Verify parcel status is IN_HUB or DELIVERY_RESCHEDULED
+        if (parcel.is_return_parcel &&
+            (!parcel.current_hub_id || parcel.current_hub_id !== rider.hub_id)) {
+          results.push({
+            parcel_id: parcelId,
+            parcel_tx_id: parcel.parcel_tx_id,
+            tracking_number: parcel.tracking_number,
+            success: false,
+            error: 'Select a rider from the return parcel’s current hub',
+          });
+          failedCount++;
+          continue;
+        }
         const assignableStatuses = [
           ParcelStatus.IN_HUB,
           ParcelStatus.DELIVERY_RESCHEDULED,
@@ -4541,10 +4651,9 @@ export class ParcelsService {
     const where: any = {};
 
     if (tab === 'pending') {
-      // Today's delivery assignments that still need a rider action.
+      // Unattempted assignments stay with their rider across calendar days.
       where.assigned_rider_id = riderId;
-      where.status = ParcelStatus.ASSIGNED_TO_RIDER;
-      where.assigned_at = Between(todayStart, todayEnd);
+      where.status = In([ParcelStatus.ASSIGNED_TO_RIDER, ParcelStatus.OUT_FOR_DELIVERY]);
       where.is_return_parcel = false;
     } else {
       // Every rider action completed today appears here immediately, even
@@ -4595,10 +4704,9 @@ export class ParcelsService {
     const where: any = {};
 
     if (tab === 'pending') {
-      // Return journeys assigned by the hub today.
+      // Return journeys stay pending until the assigned rider hands them over.
       where.assigned_rider_id = riderId;
       where.status = ParcelStatus.ASSIGNED_TO_RIDER;
-      where.assigned_at = Between(todayStart, todayEnd);
       where.is_return_parcel = true;
     } else {
       where.rider_action_rider_id = riderId;
@@ -4677,18 +4785,35 @@ export class ParcelsService {
    * Complete every pending return parcel assigned to this rider for a merchant.
    */
   async completeRiderReturnTask(merchantId: string, riderId: string) {
+    return this.completeRiderReturns(riderId, { merchantId });
+  }
+
+  async completeRiderReturnParcel(parcelId: string, riderId: string) {
+    return this.completeRiderReturns(riderId, { parcelId });
+  }
+
+  private async completeRiderReturns(
+    riderId: string,
+    selection: { merchantId: string } | { parcelId: string },
+  ) {
     return this.dataSource.transaction(async (manager) => {
-      const parcels = await manager
+      const query = manager
         .getRepository(Parcel)
         .createQueryBuilder('parcel')
         .setLock('pessimistic_write')
-        .where('parcel.merchant_id = :merchantId', { merchantId })
-        .andWhere('parcel.assigned_rider_id = :riderId', { riderId })
+        .where('parcel.assigned_rider_id = :riderId', { riderId })
         .andWhere('parcel.is_return_parcel = true')
         .andWhere('parcel.status = :status', {
           status: ParcelStatus.ASSIGNED_TO_RIDER,
-        })
-        .getMany();
+        });
+
+      if ('parcelId' in selection) {
+        query.andWhere('parcel.id = :parcelId', selection)
+          .andWhere('parcel.original_parcel_id IS NOT NULL');
+      } else {
+        query.andWhere('parcel.merchant_id = :merchantId', selection);
+      }
+      const parcels = await query.getMany();
 
       if (parcels.length === 0) {
         throw new NotFoundException(
@@ -4717,7 +4842,7 @@ export class ParcelsService {
       await manager.save(Parcel, parcels);
 
       return {
-        merchant_id: merchantId,
+        merchant_id: parcels[0].merchant_id,
         completed_at: completedAt,
         parcel_count: parcels.length,
         parcels: parcels.map((parcel) => ({
@@ -5314,7 +5439,7 @@ export class ParcelsService {
     }
 
     // Verify parcel is in current hub
-    const belongsToHubStore = parcel.store?.hub_id === currentHubId;
+    const belongsToHubStore = parcel.current_hub_id == null && parcel.store?.hub_id === currentHubId;
     const isPhysicallyAtHub = parcel.current_hub_id === currentHubId;
 
     if (!isPhysicallyAtHub && !belongsToHubStore) {
@@ -5336,6 +5461,9 @@ export class ParcelsService {
 
     if (!destinationHub) {
       throw new NotFoundException('Destination hub not found');
+    }
+    if (!destinationHub.is_active) {
+      throw new BadRequestException('Destination hub is not active');
     }
 
     // Cannot transfer to same hub
@@ -5402,6 +5530,10 @@ export class ParcelsService {
       throw new NotFoundException('Destination hub not found');
     }
 
+    if (!destinationHub.is_active) {
+      throw new BadRequestException('Destination hub is not active');
+    }
+
     // 2. Fetch all requested parcels
     const parcels = await this.parcelRepository.find({
       where: { id: In(parcel_ids) },
@@ -5414,7 +5546,7 @@ export class ParcelsService {
     // FIX 3: Explicitly type the promises array
     const updatePromises: Promise<Parcel>[] = [];
 
-    for (const id of parcel_ids) {
+    for (const id of new Set(parcel_ids)) {
       const parcel = parcels.find((p) => p.id === id);
 
       // --- Validation Checks ---
@@ -5424,7 +5556,7 @@ export class ParcelsService {
       }
 
       const isPhysicallyAtHub = parcel.current_hub_id === currentHubId;
-      const belongsToHubStore = parcel.store?.hub_id === currentHubId;
+      const belongsToHubStore = parcel.current_hub_id == null && parcel.store?.hub_id === currentHubId;
 
       if (!isPhysicallyAtHub && !belongsToHubStore) {
         errors.push({
@@ -5501,6 +5633,7 @@ export class ParcelsService {
     minAmount?: number,
     maxAmount?: number,
     deliveryType?: DeliveryType,
+    returnOnly = false,
   ) {
     const skip = (page - 1) * limit;
 
@@ -5525,6 +5658,13 @@ export class ParcelsService {
       .andWhere('parcel.status = :status', { status: ParcelStatus.IN_TRANSIT })
       .andWhere('parcel.received_at_destination_hub IS NULL');
 
+    if (returnOnly) {
+      queryBuilder
+        .andWhere('parcel.is_inter_hub_transfer = true')
+        .andWhere('parcel.is_return_parcel = true')
+        .andWhere('parcel.original_parcel_id IS NOT NULL');
+    }
+
     this.applyParcelListFilters(queryBuilder, {
       search,
       merchantId,
@@ -5544,6 +5684,7 @@ export class ParcelsService {
       order,
       'parcel.transferred_at',
     );
+    if (returnOnly) queryBuilder.addOrderBy('parcel.id', 'ASC');
     queryBuilder.skip(skip).take(limit);
 
     const [parcels, total] = await queryBuilder.getManyAndCount();
@@ -5640,7 +5781,7 @@ export class ParcelsService {
     });
 
     // 2. Process each parcel
-    for (const id of parcel_ids) {
+    for (const id of new Set(parcel_ids)) {
       const parcel = parcels.find((p) => p.id === id);
 
       // --- Validation Checks ---
@@ -5728,6 +5869,7 @@ export class ParcelsService {
     minAmount?: number,
     maxAmount?: number,
     deliveryType?: DeliveryType,
+    returnOnly?: boolean,
   ) {
     const skip = (page - 1) * limit;
 
@@ -5748,8 +5890,7 @@ export class ParcelsService {
       .leftJoinAndSelect('assignedRider.hub', 'assignedRiderHub')
       .leftJoinAndSelect('parcel.delivery_coverage_area', 'coverageArea')
       .leftJoinAndSelect('parcel.thirdPartyProvider', 'thirdPartyProvider')
-      .where('parcel.origin_hub_id = :hubId', { hubId })
-      .andWhere('parcel.is_inter_hub_transfer = :isTransfer', {
+      .where('parcel.is_inter_hub_transfer = :isTransfer', {
         isTransfer: true,
       })
       // This is the active assigned-transfer list, not transfer history.
@@ -5760,6 +5901,33 @@ export class ParcelsService {
       })
       .andWhere('parcel.destination_hub_id IS NOT NULL')
       .andWhere('parcel.received_at_destination_hub IS NULL');
+
+    if (returnOnly) {
+      // The origin stays fixed across Hub transfers. The departure event
+      // identifies the sender of the current leg.
+      const transferSource = queryBuilder.subQuery()
+        .select('departure.from_hub_id')
+        .from(ParcelTrackingEvent, 'departure')
+        .where('departure.parcel_id = parcel.id')
+        .andWhere('departure.event_type = :departureType')
+        .andWhere('departure.to_hub_id = parcel.destination_hub_id')
+        .orderBy('departure.occurred_at', 'DESC')
+        .addOrderBy('departure.id', 'DESC')
+        .limit(1)
+        .getQuery();
+      queryBuilder
+        .andWhere('parcel.is_return_parcel = true')
+        .andWhere('parcel.original_parcel_id IS NOT NULL')
+        .andWhere(`COALESCE(${transferSource}, parcel.origin_hub_id) = :hubId`, {
+          hubId,
+          departureType: ParcelTrackingEventType.HUB_TRANSFER_STARTED,
+        });
+    } else {
+      queryBuilder.andWhere('parcel.origin_hub_id = :hubId', { hubId });
+      if (returnOnly === false) {
+        queryBuilder.andWhere('parcel.is_return_parcel IS NOT TRUE');
+      }
+    }
 
     this.applyParcelListFilters(queryBuilder, {
       search,
@@ -5780,6 +5948,7 @@ export class ParcelsService {
       order,
       'parcel.transferred_at',
     );
+    if (returnOnly !== undefined) queryBuilder.addOrderBy('parcel.id', 'ASC');
     queryBuilder.skip(skip).take(limit);
 
     const [parcels, total] = await queryBuilder.getManyAndCount();
@@ -5840,14 +6009,7 @@ export class ParcelsService {
     } = options;
     const skip = (page - 1) * limit;
 
-    // Define all successful delivery statuses (parcels that have been completed)
-    // These are parcels that have gone through the delivery process and COD has been collected
-    const completedStatuses = [
-      ParcelStatus.PARTIAL_DELIVERY,
-      ParcelStatus.EXCHANGE,
-      ParcelStatus.PAID_RETURN,
-      ParcelStatus.RETURNED,
-    ];
+    const completedStatuses = UNPROCESSED_DELIVERY_OUTCOMES;
 
     // Build query
     const queryBuilder = this.parcelRepository
@@ -5880,6 +6042,13 @@ export class ParcelsService {
       queryBuilder.where('1=1');
     }
     queryBuilder.andWhere('parcel.cod_cleared_at IS NOT NULL'); // Only show parcels AFTER COD collection
+    queryBuilder
+      .andWhere('parcel.is_return_parcel = false')
+      .andWhere(`NOT EXISTS (
+        SELECT 1 FROM parcels "processedReturn"
+        WHERE "processedReturn".original_parcel_id = parcel.id
+          AND "processedReturn".is_return_parcel = true
+      )`);
 
     // Filter by specific status if provided
     if (status && completedStatuses.includes(status)) {
@@ -5938,6 +6107,13 @@ export class ParcelsService {
         statuses: successfulStatuses,
       })
       .andWhere('parcel.cod_cleared_at IS NOT NULL'); // Only already-cleared parcels
+    collectableQuery
+      .andWhere('parcel.is_return_parcel = false')
+      .andWhere(`NOT EXISTS (
+        SELECT 1 FROM parcels "processedReturn"
+        WHERE "processedReturn".original_parcel_id = parcel.id
+          AND "processedReturn".is_return_parcel = true
+      )`);
 
     if (merchantId) {
       collectableQuery.andWhere('parcel.merchant_id = :merchantId', {
@@ -5998,6 +6174,7 @@ export class ParcelsService {
       deliveryType?: DeliveryType;
       status?: ParcelStatus | 'ACTIVE';
       codStatus?: string;
+      confirmableOnly?: boolean;
     } = {},
   ) {
     const {
@@ -6017,22 +6194,15 @@ export class ParcelsService {
       deliveryType,
       status,
       codStatus,
+      confirmableOnly = false,
     } = options;
     const skip = (page - 1) * limit;
-
-    // Successful delivery statuses (used for collectable amount calculations)
-    const successfulStatuses = [
-      ParcelStatus.DELIVERED,
-      ParcelStatus.PARTIAL_DELIVERY,
-      ParcelStatus.EXCHANGE,
-      ParcelStatus.PAID_RETURN,
-    ];
 
     // Status filters use the rider action while it is awaiting hub confirmation.
     // After confirmation, the operational parcel status is used again.
     const statuses = status
       ? status === 'ACTIVE'
-        ? successfulStatuses
+        ? riderCashStatuses
         : [status]
       : null;
 
@@ -6055,15 +6225,15 @@ export class ParcelsService {
       .leftJoinAndSelect('parcel.thirdPartyProvider', 'thirdPartyProvider')
       .leftJoinAndSelect('merchant.user', 'merchantUser')
       .where('parcel.current_hub_id = :hubId', { hubId })
-      .andWhere('parcel.assigned_rider_id = :riderId', { riderId })
-      .andWhere(
-        '(parcel.status = :assignedStatus OR parcel.hub_confirmation_status = :pendingHubConfirmation OR (parcel.hub_confirmation_status IS NULL AND parcel.cod_cleared_at IS NULL AND parcel.status IN (:...legacyOutcomeStatuses)))',
-        {
-          assignedStatus: ParcelStatus.ASSIGNED_TO_RIDER,
-          pendingHubConfirmation: 'PENDING',
-          legacyOutcomeStatuses: successfulStatuses,
-        },
-      );
+      .andWhere('parcel.assigned_rider_id = :riderId', { riderId });
+
+    const confirmationCondition = riderCashConfirmationCondition(queryBuilder);
+    queryBuilder.andWhere(
+      confirmableOnly
+        ? confirmationCondition
+        : `(parcel.status = :assignedStatus OR ${confirmationCondition})`,
+      { assignedStatus: ParcelStatus.ASSIGNED_TO_RIDER },
+    );
 
     // If caller requested a status filter, apply it. Otherwise list all assigned parcels.
     if (statuses && statuses.length) {
@@ -6112,23 +6282,19 @@ export class ParcelsService {
       })
       .getCount();
 
-    // Calculate total collectable amount (not-yet-cleared successful deliveries for this rider)
-    const statusesForCollect = status
-      ? status === 'ACTIVE'
-        ? successfulStatuses
-        : [status]
-      : successfulStatuses;
-
-    const collectableQuery = this.parcelRepository
-      .createQueryBuilder('parcel')
+    const collectableQuery = queryBuilder.clone()
       .select('SUM(parcel.cod_collected_amount)', 'total')
-      .where('parcel.current_hub_id = :hubId', { hubId })
-      .andWhere('parcel.assigned_rider_id = :riderId', { riderId })
-      .andWhere('parcel.cod_cleared_at IS NULL')
+      .orderBy()
+      .andWhere(confirmationCondition)
+      .andWhere('parcel.cod_status IS DISTINCT FROM :refundedCod', {
+        refundedCod: CodStatus.REFUNDED,
+      })
       .andWhere(
-        'COALESCE(parcel.rider_action_status, parcel.status::text) IN (:...statuses)',
+        `CASE WHEN parcel.hub_confirmation_status = :pendingCashConfirmation
+          THEN COALESCE(parcel.rider_action_status, parcel.status::text)
+          ELSE parcel.status::text END IN (:...cashActions)`,
         {
-          statuses: statusesForCollect,
+          cashActions: riderCashStatuses,
         },
       );
 
@@ -6365,6 +6531,9 @@ export class ParcelsService {
       status: ParcelStatus.DELIVERY_RESCHEDULED,
     });
     queryBuilder.andWhere('parcel.assigned_rider_id IS NULL');
+    queryBuilder.andWhere('parcel.hub_confirmation_status IS DISTINCT FROM :pending', {
+      pending: HubConfirmationStatus.PENDING,
+    });
 
     this.applyParcelListFilters(queryBuilder, {
       search,
@@ -6451,15 +6620,30 @@ export class ParcelsService {
       .leftJoinAndSelect('parcel.destinationHub', 'destinationHub')
       .leftJoinAndSelect('parcel.thirdPartyProvider', 'thirdPartyProvider');
 
-    // Hub filter: if hubId provided, scope to hub; otherwise system-wide (admin)
+    const latestReturn = queryBuilder.subQuery()
+      .select('latestReturn.id')
+      .from(Parcel, 'latestReturn')
+      .where('latestReturn.original_parcel_id = parcel.id')
+      .andWhere('latestReturn.is_return_parcel = true')
+      .orderBy('latestReturn.created_at', 'DESC')
+      .addOrderBy('latestReturn.id', 'DESC')
+      .limit(1)
+      .getQuery();
+    queryBuilder
+      .innerJoinAndMapMany(
+        'parcel.returnParcels',
+        Parcel,
+        'linkedReturn',
+        `linkedReturn.id = ${latestReturn}`,
+      )
+      .leftJoinAndSelect('linkedReturn.currentHub', 'returnHub')
+      .leftJoinAndSelect('linkedReturn.assignedRider', 'returnRider')
+      .leftJoinAndSelect('returnRider.user', 'returnRiderUser')
+      .where('parcel.is_return_parcel = false');
+
     if (hubId) {
-      queryBuilder.where('parcel.current_hub_id = :hubId', { hubId });
-    } else {
-      queryBuilder.where('1=1');
+      queryBuilder.andWhere('linkedReturn.current_hub_id = :hubId', { hubId });
     }
-    queryBuilder.andWhere('parcel.status = :status', {
-      status: ParcelStatus.RETURN_TO_MERCHANT,
-    });
 
     this.applyParcelListFilters(queryBuilder, {
       search,
@@ -6472,42 +6656,20 @@ export class ParcelsService {
       minAmount,
       maxAmount,
       deliveryType,
+      includeLinkedReturnInSearch: true,
     });
 
-    this.applyParcelListSorting(
-      queryBuilder,
-      sortBy,
-      order,
-      'parcel.updated_at',
-    );
+    if (sortBy === 'updated_at' || sortBy === 'created_at') {
+      queryBuilder.orderBy(`linkedReturn.${sortBy}`, order);
+    } else {
+      this.applyParcelListSorting(queryBuilder, sortBy, order);
+    }
+    queryBuilder.addOrderBy('parcel.id', 'ASC');
 
     const total = await queryBuilder.getCount();
     queryBuilder.skip(skip).take(limit);
     const parcels = await queryBuilder.getMany();
 
-    // Get the linked return parcels for each original parcel
-    const parcelIds = parcels.map((p) => p.id);
-    const returnParcels =
-      parcelIds.length > 0
-        ? await this.parcelRepository.find({
-            where: {
-              original_parcel_id: In(parcelIds),
-              is_return_parcel: true,
-            },
-            select: [
-              'id',
-              'parcel_tx_id',
-              'tracking_number',
-              'status',
-              'original_parcel_id',
-            ],
-          })
-        : [];
-
-    // Create a map for quick lookup
-    const returnParcelMap = new Map(
-      returnParcels.map((rp) => [rp.original_parcel_id, rp]),
-    );
     const merchantStores = await this.getMerchantStoresMap(parcels);
 
     // Transform parcels with return parcel info
@@ -6517,19 +6679,18 @@ export class ParcelsService {
         merchantStores,
         'MERCHANT',
       );
-      const returnParcel = returnParcelMap.get(parcel.id);
+      const returnParcel = parcel.returnParcels?.[0];
 
       return {
         ...baseItem,
         original_parcel_id: parcel.parcel_tx_id || parcel.tracking_number,
+        original_status: parcel.status,
         new_parcel_id:
           returnParcel?.parcel_tx_id || returnParcel?.tracking_number || null,
         return_parcel: returnParcel
           ? {
-              id: returnParcel.id,
-              parcel_tx_id: returnParcel.parcel_tx_id,
-              tracking_number: returnParcel.tracking_number,
-              status: returnParcel.status,
+              ...this.toDeliveryOutcomeItem(returnParcel, merchantStores, 'MERCHANT'),
+              destination: returnParcel.customer_address,
             }
           : null,
       };
@@ -6639,221 +6800,126 @@ export class ParcelsService {
   }
 
   /**
-   * Hub Manager marks parcel as RETURN_TO_MERCHANT
-   * Creates a NEW return parcel to track the return journey back to merchant
-   *
-   * Used for: RETURNED, PAID_RETURN, PARTIAL_DELIVERY, EXCHANGE outcomes
+   * Create one linked return journey while retaining the original outcome.
    */
   async markReturnToMerchant(
     parcelId: string,
     hubId: string | null,
     notes?: string,
   ) {
-    const whereCondition: any = { id: parcelId };
-    if (hubId) {
-      whereCondition.current_hub_id = hubId;
-    }
-
-    const originalParcel = await this.parcelRepository.findOne({
-      where: whereCondition,
-      relations: ['store', 'merchant'],
-    });
-
-    if (!originalParcel) {
-      throw new NotFoundException(
-        hubId ? 'Parcel not found in your hub' : 'Parcel not found',
-      );
-    }
-
-    const allowedStatuses = [
-      ParcelStatus.RETURNED,
-      ParcelStatus.PAID_RETURN,
-      ParcelStatus.PARTIAL_DELIVERY,
-      ParcelStatus.EXCHANGE,
-      ParcelStatus.RETURNED_TO_HUB,
-    ];
-
-    if (!allowedStatuses.includes(originalParcel.status)) {
-      throw new BadRequestException(
-        `Cannot mark as return to merchant. Current status: ${originalParcel.status}`,
-      );
-    }
-    const previousOriginalStatus = originalParcel.status;
-
-    // Get merchant_id (User ID) - parcel.merchant_id references User, not Merchant entity
-    let merchantId: string | null = originalParcel.merchant_id;
-
-    // Fallback: Get user_id from store's merchant
-    if (!merchantId && originalParcel.store?.merchant_id) {
-      // Query merchant to get user_id
-      const merchant = await this.merchantRepository.findOne({
-        where: { id: originalParcel.store.merchant_id },
+    return this.dataSource.transaction(async (manager) => {
+      // Lock the original without joining nullable relations. This serializes
+      // return creation even though the original status stays unchanged.
+      const locked = await manager.findOne(Parcel, {
+        where: { id: parcelId, ...(hubId ? { current_hub_id: hubId } : {}) },
+        lock: { mode: 'pessimistic_write' },
       });
-      merchantId = merchant?.user_id || null;
-    }
+      if (!locked) {
+        throw new NotFoundException(hubId ? 'Parcel not found in your hub' : 'Parcel not found');
+      }
+      if (locked.is_return_parcel) {
+        throw new BadRequestException('A return parcel already represents the return journey');
+      }
+      const existing = await manager.findOne(Parcel, {
+        where: { original_parcel_id: parcelId, is_return_parcel: true },
+        select: ['id', 'parcel_tx_id', 'tracking_number'],
+      });
+      if (existing) {
+        throw new ConflictException(
+          `Return parcel ${existing.parcel_tx_id || existing.tracking_number} already exists.`,
+        );
+      }
+      if (!RETURN_TO_MERCHANT_SOURCE_STATUSES.includes(locked.status)) {
+        throw new BadRequestException(
+          `Cannot create a return parcel from status ${locked.status}`,
+        );
+      }
+      if (
+        UNPROCESSED_DELIVERY_OUTCOMES.includes(locked.status) &&
+        !locked.cod_cleared_at
+      ) {
+        throw new BadRequestException('Confirm cash collection before creating a return parcel');
+      }
+      const sourceHubId = locked.current_hub_id;
+      if (!sourceHubId) {
+        throw new BadRequestException('The original parcel must have a current Hub');
+      }
+      const originalParcel = await manager.findOneOrFail(Parcel, {
+        where: { id: parcelId },
+        relations: ['store', 'merchant', 'merchant.user'],
+      });
+      const merchantId = originalParcel.merchant_id || originalParcel.store?.merchant_id;
+      if (!merchantId) {
+        throw new BadRequestException('Cannot create return parcel: No merchant found for this parcel');
+      }
 
-    if (!merchantId) {
-      this.logger.error(
-        `[RETURN TO MERCHANT] No merchant found for parcel ${parcelId}. ` +
-          `parcel.merchant_id: ${originalParcel.merchant_id}, ` +
-          `store.merchant_id: ${originalParcel.store?.merchant_id}`,
-      );
-      throw new BadRequestException(
-        'Cannot create return parcel: No merchant found for this parcel',
-      );
-    }
-
-    // Update original parcel using QueryBuilder to avoid relationship issues
-    const updateData: any = {
-      status: ParcelStatus.RETURN_TO_MERCHANT,
-    };
-
-    // Fix merchant_id if it was null
-    if (!originalParcel.merchant_id) {
-      updateData.merchant_id = merchantId;
-    }
-
-    if (notes) {
-      updateData.admin_notes = notes;
-    }
-
-    // Create a NEW return parcel to track the return journey
-    const returnTrackingNumber = await this.generateReturnTrackingNumber(
-      originalParcel.tracking_number,
-    );
-    const returnParcelTxId = await this.generateParcelTxId(
-      this.getParcelIdPrefix({
-        isReturnParcel: true,
-        status: ParcelStatus.RETURN_TO_MERCHANT,
-      }),
-    );
-
-    const returnParcel = this.parcelRepository.create({
-      // Tracking
-      tracking_number: returnTrackingNumber,
-      parcel_tx_id: returnParcelTxId, // Display ID like #139679
-      merchant_order_id: originalParcel.merchant_order_id,
-
-      // Link to original
-      original_parcel_id: originalParcel.id,
-      is_return_parcel: true,
-
-      // Merchant info (use resolved merchantId)
-      merchant_id: merchantId,
-      store_id: originalParcel.store_id,
-
-      // For return: pickup from customer address, deliver to merchant/store
-      delivery_area: originalParcel.customer_address,
-      customer_address: originalParcel.delivery_area,
-
-      // Customer info (original merchant/store becomes recipient)
-      customer_name:
-        originalParcel.store?.business_name ||
-        originalParcel.merchant?.user?.full_name ||
-        'Merchant',
-      customer_phone:
-        originalParcel.store?.phone_number ||
-        originalParcel.merchant?.user?.phone ||
-        '',
-
-      // Parcel details
-      product_description: `RETURN: ${originalParcel.product_description || 'N/A'}`,
-      product_price: originalParcel.product_price,
-      product_weight: originalParcel.product_weight,
-      parcel_type: originalParcel.parcel_type,
-
-      // No COD for returns (merchant handles refund separately)
-      is_cod: false,
-      cod_amount: 0,
-      delivery_charge: 0, // Return charges handled separately
-      weight_charge: 0,
-      cod_charge: 0,
-      total_charge: 0,
-
-      // Status
-      status: ParcelStatus.IN_HUB, // Ready to be assigned for return
-      payment_status: PaymentStatus.UNPAID,
-
-      // Hub
-      current_hub_id: hubId,
-
-      // Reason
-      return_reason:
-        originalParcel.return_reason || notes || 'Return to merchant',
-    });
-
-    returnParcel.tracking_context = {
-      actor_type: ParcelTrackingActorType.HUB,
-      actor_id: hubId,
-      source: 'RETURN_TO_MERCHANT',
-    };
-
-    // The original state, linked return parcel, and both tracking ledgers are
-    // committed atomically. A failure cannot leave RETURN_TO_MERCHANT without
-    // a usable return tracking number (or vice versa).
-    await this.dataSource.transaction(async (manager) => {
+      const actorType = hubId ? ParcelTrackingActorType.HUB : ParcelTrackingActorType.ADMIN;
+      const returnParcel = manager.create(Parcel, {
+        tracking_number: await this.generateReturnTrackingNumber(originalParcel.tracking_number),
+        parcel_tx_id: await this.generateParcelTxId('MR'),
+        merchant_order_id: originalParcel.merchant_order_id,
+        original_parcel_id: parcelId,
+        is_return_parcel: true,
+        merchant_id: merchantId,
+        store_id: originalParcel.store_id,
+        delivery_area: originalParcel.store?.area || originalParcel.delivery_area,
+        customer_address: originalParcel.store?.business_address ||
+          originalParcel.merchant?.full_address || originalParcel.delivery_area,
+        customer_name: originalParcel.store?.business_name ||
+          originalParcel.merchant?.user?.full_name || 'Merchant',
+        customer_phone: originalParcel.store?.phone_number ||
+          originalParcel.merchant?.user?.phone || '',
+        product_description: `RETURN: ${originalParcel.product_description || 'N/A'}`,
+        product_price: originalParcel.product_price,
+        product_weight: originalParcel.product_weight,
+        parcel_type: originalParcel.parcel_type,
+        is_cod: false,
+        cod_amount: 0,
+        delivery_charge: 0,
+        weight_charge: 0,
+        cod_charge: 0,
+        total_charge: 0,
+        status: ParcelStatus.IN_HUB,
+        payment_status: PaymentStatus.UNPAID,
+        current_hub_id: sourceHubId,
+        origin_hub_id: sourceHubId,
+        return_reason: notes || originalParcel.return_reason || 'Return to merchant',
+      });
+      returnParcel.tracking_context = {
+        actor_type: actorType,
+        actor_id: hubId,
+        source: 'RETURN_TO_MERCHANT',
+      };
       await this.parcelTrackingService.ensurePersistedBaseline(
         originalParcel,
         manager,
       );
-
-      const updateResult = await manager
-        .createQueryBuilder()
-        .update(Parcel)
-        .set(updateData)
-        .where('id = :id', { id: parcelId })
-        .andWhere('status = :previousStatus', {
-          previousStatus: previousOriginalStatus,
-        })
-        .execute();
-
-      if (updateResult.affected !== 1) {
-        throw new ConflictException(
-          'Parcel status changed while creating the return journey. Please refresh and try again.',
-        );
-      }
 
       await manager.save(Parcel, returnParcel);
       await this.parcelTrackingService.record(
         originalParcel.id,
         {
           event_type: ParcelTrackingEventType.RETURN_TO_MERCHANT,
-          title: 'Returning to merchant',
+          title: 'Return parcel created',
           description: `A return journey was created as ${returnParcel.tracking_number}.`,
-          from_status: previousOriginalStatus,
-          to_status: ParcelStatus.RETURN_TO_MERCHANT,
-          actor_type: hubId
-            ? ParcelTrackingActorType.HUB
-            : ParcelTrackingActorType.ADMIN,
+          from_status: originalParcel.status,
+          to_status: originalParcel.status,
+          actor_type: actorType,
           actor_id: hubId,
           source: 'RETURN_TO_MERCHANT',
-          hub_id: hubId,
+          hub_id: sourceHubId,
           related_parcel_id: returnParcel.id,
           related_tracking_number: returnParcel.tracking_number,
           metadata: notes ? { notes } : null,
         },
         manager,
       );
+      return { original_parcel: originalParcel, return_parcel: returnParcel };
     });
-
-    // Keep the returned in-memory object consistent with the committed row.
-    originalParcel.status = ParcelStatus.RETURN_TO_MERCHANT;
-    originalParcel.merchant_id = merchantId;
-    if (notes) originalParcel.admin_notes = notes;
-
-    this.logger.log(
-      `[RETURN TO MERCHANT] Original: ${originalParcel.tracking_number}, ` +
-        `Return Parcel: ${returnParcel.tracking_number}, Hub: ${hubId}`,
-    );
-
-    return {
-      original_parcel: originalParcel,
-      return_parcel: returnParcel,
-    };
   }
 
   /**
-   * Bulk mark parcels as RETURN_TO_MERCHANT
+   * Bulk create linked return parcels
    * Creates return parcels for each original parcel
    */
   async bulkMarkReturnToMerchant(
@@ -6933,52 +6999,61 @@ export class ParcelsService {
    *
    * Allowed from: RETURNED, PAID_RETURN, PARTIAL_DELIVERY, EXCHANGE, RETURNED_TO_HUB, IN_HUB
    */
-  async markAsRescheduled(parcelId: string, hubId: string | null) {
-    const whereCondition: any = { id: parcelId };
-    if (hubId) {
-      whereCondition.current_hub_id = hubId;
-    }
+  async markAsRescheduled(parcelId: string, hubId: string | null, fromReport = false) {
+    return this.dataSource.transaction(async (manager) => {
+      const parcel = await manager.findOne(Parcel, {
+        where: { id: parcelId, ...(hubId ? { current_hub_id: hubId } : {}) },
+        lock: { mode: 'pessimistic_write' },
+      });
 
-    const parcel = await this.parcelRepository.findOne({
-      where: whereCondition,
+      if (!parcel) {
+        throw new NotFoundException(
+          hubId ? 'Parcel not found in your hub' : 'Parcel not found',
+        );
+      }
+
+      const isDeliveryOutcome = UNPROCESSED_DELIVERY_OUTCOMES.includes(parcel.status);
+      if (
+        parcel.hub_confirmation_status === HubConfirmationStatus.PENDING ||
+        (isDeliveryOutcome && !parcel.cod_cleared_at)
+      ) {
+        throw new BadRequestException(
+          'Confirm the rider action before rescheduling the parcel',
+        );
+      }
+
+      const canReschedule = isDeliveryOutcome ||
+        parcel.status === ParcelStatus.RETURNED_TO_HUB ||
+        parcel.status === ParcelStatus.IN_HUB ||
+        (fromReport && parcel.status !== ParcelStatus.DELIVERED);
+      if (!canReschedule) {
+        throw new BadRequestException(
+          `Cannot reschedule parcel. Current status: ${parcel.status}`,
+        );
+      }
+
+      if (parcel.is_return_parcel || parcel.invoice_id || await manager.existsBy(Parcel, {
+        original_parcel_id: parcel.id,
+        is_return_parcel: true,
+      })) {
+        throw new BadRequestException('A parcel with a return journey or invoice cannot be rescheduled');
+      }
+
+      // Cash confirmation counts the rider's reschedule attempt.
+      parcel.status = ParcelStatus.DELIVERY_RESCHEDULED;
+      parcel.assigned_rider_id = null;
+      parcel.assigned_at = null;
+      parcel.rider_accepted_at = null;
+      parcel.out_for_delivery_at = null;
+
+      await manager.save(Parcel, parcel);
+
+      this.logger.log(
+        `[RESCHEDULE DELIVERY] Parcel: ${parcel.tracking_number}, Hub: ${hubId}`,
+      );
+
+      return parcel;
     });
-
-    if (!parcel) {
-      throw new NotFoundException(
-        hubId ? 'Parcel not found in your hub' : 'Parcel not found',
-      );
-    }
-
-    const allowedStatuses = [
-      ParcelStatus.RETURNED,
-      ParcelStatus.PAID_RETURN,
-      ParcelStatus.PARTIAL_DELIVERY,
-      ParcelStatus.EXCHANGE,
-      ParcelStatus.RETURNED_TO_HUB,
-      ParcelStatus.IN_HUB,
-    ];
-
-    if (!allowedStatuses.includes(parcel.status)) {
-      throw new BadRequestException(
-        `Cannot reschedule parcel. Current status: ${parcel.status}`,
-      );
-    }
-
-    // Update to DELIVERY_RESCHEDULED and clear rider assignment
-    // Note: reschedule_count is incremented when assigned to rider, not here
-    parcel.status = ParcelStatus.DELIVERY_RESCHEDULED;
-    parcel.assigned_rider_id = null;
-    parcel.assigned_at = null;
-    parcel.rider_accepted_at = null;
-    parcel.out_for_delivery_at = null;
-
-    await this.parcelRepository.save(parcel);
-
-    this.logger.log(
-      `[RESCHEDULE DELIVERY] Parcel: ${parcel.tracking_number}, Hub: ${hubId}`,
-    );
-
-    return parcel;
   }
 
   /**
@@ -7081,6 +7156,11 @@ export class ParcelsService {
     if (!parcel) {
       throw new NotFoundException('Parcel not found in your hub');
     }
+    if (parcel.hub_confirmation_status === HubConfirmationStatus.PENDING) {
+      throw new BadRequestException(
+        'Confirm the rider action before preparing redelivery',
+      );
+    }
 
     if (parcel.status !== ParcelStatus.DELIVERY_RESCHEDULED) {
       throw new BadRequestException(
@@ -7129,6 +7209,7 @@ export class ParcelsService {
       maxAmount,
       deliveryType,
       paymentStatus,
+      includeLinkedReturnInSearch,
     } = filters;
 
     if (merchantId) {
@@ -7208,6 +7289,10 @@ export class ParcelsService {
           coverageArea.zone ILIKE :keyword OR
           coverageArea.city ILIKE :keyword OR
           parcel.delivery_area ILIKE :keyword
+          ${includeLinkedReturnInSearch ? `
+          OR linkedReturn.tracking_number ILIKE :keyword
+          OR linkedReturn.parcel_tx_id ILIKE :keyword
+          ` : ''}
         )`,
         { keyword },
       );
@@ -7406,21 +7491,8 @@ export class ParcelsService {
       ) / 100,
     );
 
-    const successfulActions = [
-      ParcelStatus.DELIVERED,
-      ParcelStatus.PARTIAL_DELIVERY,
-      ParcelStatus.EXCHANGE,
-      ParcelStatus.PAID_RETURN,
-    ];
-    const actionStatus =
-      parcel.hub_confirmation_status === 'PENDING'
-        ? parcel.rider_action_status || parcel.status
-        : parcel.status;
-    const canConfirm =
-      parcel.hub_confirmation_status === 'PENDING' ||
-      (!parcel.hub_confirmation_status &&
-        !parcel.cod_cleared_at &&
-        successfulActions.includes(parcel.status));
+    const actionStatus = riderCashAction(parcel);
+    const canConfirm = canConfirmRiderCash(parcel);
 
     return {
       ...toParcelListItem(parcel),
@@ -7430,16 +7502,9 @@ export class ParcelsService {
       status: parcel.status,
       action_status: actionStatus,
       can_confirm: canConfirm,
-      collectable_amount:
-        canConfirm && successfulActions.includes(actionStatus)
-          ? Number(parcel.cod_collected_amount) || 0
-          : 0,
+      collectable_amount: canConfirm ? expectedRiderCash(parcel) : 0,
       merchant_amount_status:
-        successfulActions.includes(actionStatus) && parcel.hub_confirmed_at
-          ? 'AVAILABLE'
-          : successfulActions.includes(actionStatus)
-            ? 'PENDING'
-            : 'NOT_APPLICABLE',
+        riderCashStatuses.includes(actionStatus) ? 'PENDING' : 'NOT_APPLICABLE',
       reason: parcel.return_reason || null,
 
       destination,
@@ -8075,15 +8140,16 @@ export class ParcelsService {
     }
 
     if (dto.action_status === ParcelStatus.RETURN_TO_MERCHANT) {
-      // Force allowed status to bypass workflow validation
-      parcel.status = ParcelStatus.RETURNED_TO_HUB;
-      await this.parcelRepository.save(parcel);
       await this.markReturnToMerchant(parcel.id, hubId);
+      await this.parcelRepository.update(parcel.id, { is_issue_resolved: true });
+      return { ...parcel, is_issue_resolved: true };
     } else if (dto.action_status === ParcelStatus.DELIVERY_RESCHEDULED) {
-      // Force allowed status to bypass workflow validation
-      parcel.status = ParcelStatus.IN_HUB;
-      await this.parcelRepository.save(parcel);
-      await this.markAsRescheduled(parcel.id, hubId);
+      if (parcel.hub_confirmation_status === HubConfirmationStatus.PENDING) {
+        throw new BadRequestException(
+          'Confirm the rider action before rescheduling the parcel',
+        );
+      }
+      await this.markAsRescheduled(parcel.id, hubId, true);
     } else {
       parcel.status = dto.action_status;
       await this.parcelRepository.save(parcel);
@@ -8146,21 +8212,25 @@ export class ParcelsService {
 
       try {
         if (dto.action_status === ParcelStatus.RETURN_TO_MERCHANT) {
-          parcel.status = ParcelStatus.RETURNED_TO_HUB;
-          await this.parcelRepository.save(parcel);
           await this.markReturnToMerchant(parcel.id, hubId);
+          await this.parcelRepository.update(parcel.id, { is_issue_resolved: true });
         } else if (dto.action_status === ParcelStatus.DELIVERY_RESCHEDULED) {
-          parcel.status = ParcelStatus.IN_HUB;
-          await this.parcelRepository.save(parcel);
-          await this.markAsRescheduled(parcel.id, hubId);
+          if (parcel.hub_confirmation_status === HubConfirmationStatus.PENDING) {
+            throw new BadRequestException(
+              'Confirm the rider action before rescheduling the parcel',
+            );
+          }
+          await this.markAsRescheduled(parcel.id, hubId, true);
         } else {
           parcel.status = dto.action_status;
           await this.parcelRepository.save(parcel);
         }
 
         // Finalize report resolution
-        parcel.is_issue_resolved = true;
-        await this.parcelRepository.save(parcel);
+        if (dto.action_status !== ParcelStatus.RETURN_TO_MERCHANT) {
+          parcel.is_issue_resolved = true;
+          await this.parcelRepository.save(parcel);
+        }
 
         results.push({
           parcel_id: id,
@@ -8647,29 +8717,19 @@ export class ParcelsService {
     let transferred = 0;
     let failed = 0;
 
+    const notifications: Parcel[] = [];
     try {
+      const locked = new Map<string, Parcel>();
+      for (const id of [...new Set(parcel_ids)].sort()) {
+        const parcel = await queryRunner.manager.findOne(Parcel, {
+          where: { id },
+          lock: { mode: 'pessimistic_write' },
+        });
+        if (parcel) locked.set(id, parcel);
+      }
       for (const parcelId of parcel_ids) {
         try {
-          const parcel = await queryRunner.manager.findOne(Parcel, {
-            where: { id: parcelId },
-            relations: [
-              'merchant',
-              'merchant.user',
-              'customer',
-              'store',
-              'store.hub',
-              'store.merchant',
-              'store.merchant.user',
-              'assignedRider',
-              'assignedRider.user',
-              'assignedRider.hub',
-              'delivery_coverage_area',
-              'currentHub',
-              'originHub',
-              'destinationHub',
-              'thirdPartyProvider',
-            ],
-          });
+          const parcel = locked.get(parcelId);
 
           if (!parcel) {
             results.push({
@@ -8720,9 +8780,15 @@ export class ParcelsService {
           }
 
           // Verify parcel belongs to this hub
-          if (parcel.current_hub_id && parcel.current_hub_id !== hubId) {
-            // Also check store hub as fallback
-            if (!parcel.store || parcel.store.hub_id !== hubId) {
+          if (parcel.current_hub_id !== hubId) {
+            // Store ownership cannot override custody at another hub.
+            const storeHubId = parcel.current_hub_id == null
+              ? (await queryRunner.manager.findOne(Parcel, {
+                  where: { id: parcel.id },
+                  relations: ['store'],
+                }))?.store?.hub_id
+              : null;
+            if (parcel.current_hub_id != null || storeHubId !== hubId) {
               results.push({
                 parcel_id: parcelId,
                 parcel_tx_id: parcel.parcel_tx_id,
@@ -8785,11 +8851,7 @@ export class ParcelsService {
             `[RIDER TRANSFER] Parcel: ${parcel.tracking_number}, From: ${previousRiderId}, To: ${targetRider.user?.full_name || targetRider.id}`,
           );
 
-          // Notify new rider via SMS
-          await this.sendAssignForRiderSms(
-            updatedParcel || parcel,
-            targetRider,
-          );
+          notifications.push(updatedParcel || parcel);
         } catch (err: any) {
           results.push({
             parcel_id: parcelId,
@@ -8806,6 +8868,10 @@ export class ParcelsService {
       throw err;
     } finally {
       await queryRunner.release();
+    }
+
+    for (const parcel of notifications) {
+      await this.sendAssignForRiderSms(parcel, targetRider);
     }
 
     this.logger.log(

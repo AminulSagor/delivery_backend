@@ -13,6 +13,7 @@ import {
   InvoiceStatus,
 } from '../entities/merchant-invoice.entity';
 import { Parcel, ParcelStatus } from '../../parcels/entities/parcel.entity';
+import { UNPROCESSED_DELIVERY_OUTCOMES } from '../../parcels/parcel-return-statuses';
 import { Merchant } from '../entities/merchant.entity';
 import { User } from '../../users/entities/user.entity';
 import { MerchantPayoutMethod } from '../entities/merchant-payout-method.entity';
@@ -23,6 +24,9 @@ import { PayInvoiceDto } from '../dto/pay-invoice.dto';
 import { InvoiceQueryDto } from '../dto/invoice-query.dto';
 import { MerchantFinanceService } from '../../merchant-finance/merchant-finance.service';
 import * as ExcelJS from 'exceljs';
+
+const invoiceReferenceCondition =
+  '(invoice.id::text = LOWER(:invoiceId) OR UPPER(invoice.invoice_no) = UPPER(:invoiceId))';
 
 @Injectable()
 export class MerchantInvoiceService {
@@ -44,52 +48,47 @@ export class MerchantInvoiceService {
     private merchantFinanceService: MerchantFinanceService,
   ) {}
 
-  /**
-   * Get eligible parcels for invoice generation
-   * Parcels that are:
-   * - In a terminal delivery status (DELIVERED, PARTIAL_DELIVERY, RETURNED, etc.)
-   * - Not yet invoiced
-   * - Have money to pay or charges to collect
-   */
+  private invoiceEligibleParcels(repository = this.parcelRepository) {
+    const query = repository.createQueryBuilder('parcel');
+    const linkedReturn = query.subQuery()
+      .select('1')
+      .from(Parcel, 'linked_return')
+      .where('linked_return.original_parcel_id = parcel.id')
+      .andWhere('linked_return.is_return_parcel = true')
+      .getQuery();
+
+    return query
+      .where('parcel.invoice_id IS NULL')
+      .andWhere('parcel.paid_to_merchant = false')
+      .andWhere('parcel.financial_status = :financialStatus')
+      .andWhere(`(
+        (parcel.is_return_parcel = false AND parcel.cod_cleared_at IS NOT NULL AND (
+          parcel.status = :delivered OR
+          (parcel.status IN (:...returnSourceStatuses) AND EXISTS ${linkedReturn})
+        )) OR (
+          parcel.is_return_parcel = true AND parcel.original_parcel_id IS NOT NULL
+          AND parcel.status = :handedOver AND parcel.completed_at IS NOT NULL
+        )
+      )`, {
+        financialStatus: FinancialStatus.PENDING,
+        delivered: ParcelStatus.DELIVERED,
+        // Retain historical original rows that were marked Return to Merchant.
+        returnSourceStatuses: [...UNPROCESSED_DELIVERY_OUTCOMES, ParcelStatus.RETURNED_TO_HUB, ParcelStatus.RETURN_TO_MERCHANT],
+        handedOver: ParcelStatus.RETURN_TO_MERCHANT,
+      });
+  }
+
   async getEligibleParcels(merchantId: string): Promise<Parcel[]> {
-    // Terminal statuses that are eligible for invoicing.
-    // Return parcels are only invoice-ready after they have been marked RETURN_TO_MERCHANT.
-    const terminalStatuses = [
-      ParcelStatus.DELIVERED,
-      ParcelStatus.PARTIAL_DELIVERY,
-      ParcelStatus.EXCHANGE,
-      ParcelStatus.PAID_RETURN,
-      ParcelStatus.RETURN_TO_MERCHANT,
-    ];
-
-    const parcels = await this.parcelRepository.find({
-      where: {
-        merchant_id: merchantId,
-        invoice_id: IsNull(), // NOT already invoiced
-        paid_to_merchant: false,
-        financial_status: FinancialStatus.PENDING,
-        status: In(terminalStatuses), // Only terminal statuses ready for invoicing
-      },
-      relations: [
-        'store',
-        'delivery_coverage_area',
-        'currentHub',
-        'merchant',
-        'merchant.user',
-      ],
-      order: {
-        delivered_at: 'DESC',
-      },
-    });
-
-    // Filter parcels that have money to pay OR charges to collect
-    return parcels.filter((parcel) => {
-      const codCollected = Number(parcel.cod_collected_amount) || 0;
-      const hasDeliveryCharge = parcel.delivery_charge_applicable;
-      const hasReturnCharge = parcel.return_charge_applicable;
-
-      return codCollected > 0 || hasDeliveryCharge || hasReturnCharge;
-    });
+    return this.invoiceEligibleParcels()
+      .andWhere('parcel.merchant_id = :merchantId', { merchantId })
+      .leftJoinAndSelect('parcel.store', 'store')
+      .leftJoinAndSelect('parcel.delivery_coverage_area', 'coverageArea')
+      .leftJoinAndSelect('parcel.currentHub', 'currentHub')
+      .leftJoinAndSelect('parcel.merchant', 'merchant')
+      .leftJoinAndSelect('merchant.user', 'merchantUser')
+      .orderBy('parcel.delivered_at', 'DESC', 'NULLS LAST')
+      .addOrderBy('parcel.id', 'ASC')
+      .getMany();
   }
 
   /**
@@ -187,7 +186,7 @@ export class MerchantInvoiceService {
     const totalPending = totalPayable - totalPaid;
 
     // Get eligible parcels for new invoice
-    const eligibleParcels = await this.getEligibleParcels(userId);
+    const eligibleParcels = merchant ? await this.getEligibleParcels(merchant.id) : [];
     const eligibleBreakdowns = eligibleParcels.map((parcel) =>
       this.invoiceCalculationService.calculateParcelBreakdown(parcel),
     );
@@ -321,78 +320,44 @@ export class MerchantInvoiceService {
   async generateInvoice(
     dto: GenerateInvoiceDto,
   ): Promise<{ invoice: MerchantInvoice; breakdown: any }> {
-    // First, fetch all parcels by IDs
-    const parcels = await this.parcelRepository.find({
-      where: {
-        id: In(dto.parcel_ids),
-      },
-      relations: ['store', 'delivery_coverage_area'],
-    });
-
-    // Check if all parcels were found
-    if (parcels.length !== dto.parcel_ids.length) {
-      const foundIds = parcels.map((p) => p.id);
-      const missingIds = dto.parcel_ids.filter((id) => !foundIds.includes(id));
-      throw new BadRequestException(
-        `Some parcels not found: ${missingIds.join(', ')}`,
-      );
+    const parcelIds = [...new Set(dto.parcel_ids)];
+    if (!parcelIds.length || parcelIds.length !== dto.parcel_ids.length) {
+      throw new BadRequestException('Select one or more distinct parcels');
     }
 
-    // Get unique merchant IDs from parcels
-    const merchantIds = [...new Set(parcels.map((p) => p.merchant_id))];
-
-    // Validate all parcels belong to the same merchant
-    if (merchantIds.length > 1) {
-      throw new BadRequestException(
-        'All parcels must belong to the same merchant. Selected parcels belong to multiple merchants.',
-      );
-    }
-
-    // Auto-detect merchant_id from parcels (or use provided one)
-    const merchantId = dto.merchant_id || merchantIds[0];
-
-    // If merchant_id was provided, validate it matches the parcels
-    if (dto.merchant_id && dto.merchant_id !== merchantIds[0]) {
-      throw new BadRequestException(
-        'Provided merchant_id does not match the merchant of the selected parcels',
-      );
-    }
-
-    // Validate parcels are eligible (not already invoiced or paid)
-    const ineligible = parcels.filter(
-      (p) => p.invoice_id !== null || p.paid_to_merchant === true,
-    );
-
-    if (ineligible.length > 0) {
-      throw new BadRequestException(
-        `Parcels already invoiced or paid: ${ineligible.map((p) => p.tracking_number).join(', ')}`,
-      );
-    }
-
-    // Get merchant profile to get merchant_profile_id
-    const merchantProfile = await this.merchantRepository.findOne({
-      where: { id: merchantId },
-    });
-
-    // Get merchant's default payment method
-    const defaultPayoutMethod = await this.payoutMethodRepository.findOne({
-      where: {
-        merchant_id: merchantProfile?.id || merchantId,
-        is_default: true,
-      },
-    });
-
-    // Calculate totals
-    const totals =
-      this.invoiceCalculationService.calculateInvoiceTotals(parcels);
-
-    // Start transaction
     const queryRunner =
       this.parcelRepository.manager.connection.createQueryRunner();
     await queryRunner.connect();
     await queryRunner.startTransaction();
 
     try {
+      const { manager } = queryRunner;
+      const parcels = await this.invoiceEligibleParcels(manager.getRepository(Parcel))
+        .andWhere('parcel.id IN (:...parcelIds)', { parcelIds })
+        .orderBy('parcel.id', 'ASC')
+        .setLock('pessimistic_write')
+        .getMany();
+      if (parcels.length !== parcelIds.length) {
+        const foundIds = new Set(parcels.map((parcel) => parcel.id));
+        const ineligibleIds = parcelIds.filter((id) => !foundIds.has(id));
+        throw new BadRequestException(`Parcels are no longer eligible for invoicing: ${ineligibleIds.join(', ')}`);
+      }
+
+      const merchantId = parcels[0].merchant_id;
+      if (!merchantId || parcels.some((parcel) => parcel.merchant_id !== merchantId)) {
+        throw new BadRequestException('All parcels must belong to the same merchant');
+      }
+      if (dto.merchant_id && dto.merchant_id !== merchantId) {
+        throw new BadRequestException('Provided merchant_id does not match the merchant of the selected parcels');
+      }
+
+      const merchantProfile = await manager.findOneBy(Merchant, { id: merchantId });
+      const defaultPayoutMethod = await manager.findOneBy(MerchantPayoutMethod, {
+        merchant_id: merchantId,
+        is_default: true,
+      });
+      const totals = this.invoiceCalculationService.calculateInvoiceTotals(parcels);
+
       // Generate invoice number and transaction ID
       const invoiceNo = await this.generateInvoiceNumber();
       const transactionId = await this.generateTransactionId();
@@ -425,7 +390,7 @@ export class MerchantInvoiceService {
       // Update parcels
       await queryRunner.manager.update(
         Parcel,
-        { id: In(dto.parcel_ids) },
+        { id: In(parcelIds) },
         {
           invoice_id: savedInvoice.id,
           financial_status: FinancialStatus.INVOICED,
@@ -436,12 +401,14 @@ export class MerchantInvoiceService {
 
       // Update merchant finance - move from pending to invoiced
       try {
-        await this.merchantFinanceService.moveToInvoiced(
-          merchantId,
-          totals.payable_amount,
-          savedInvoice.id,
-          invoiceNo,
-        );
+        if (totals.payable_amount !== 0) {
+          await this.merchantFinanceService.moveToInvoiced(
+            merchantId,
+            totals.payable_amount,
+            savedInvoice.id,
+            invoiceNo,
+          );
+        }
       } catch (financeError) {
         this.logger.warn(
           `Failed to update merchant finance for invoice ${invoiceNo}: ${financeError.message}`,
@@ -511,11 +478,18 @@ export class MerchantInvoiceService {
     }
 
     queryBuilder
+      // The database stores this offset-free timestamp in UTC.
+      .addSelect("invoice.created_at AT TIME ZONE 'UTC'", 'created_at_utc')
       .orderBy('invoice.created_at', 'DESC')
       .skip((page - 1) * limit)
       .take(limit);
 
-    const [invoices, total] = await queryBuilder.getManyAndCount();
+    const { entities: invoices, raw } = await queryBuilder.getRawAndEntities<{
+      invoice_id: string;
+      created_at_utc: Date;
+    }>();
+    const total = await queryBuilder.getCount();
+    const creationDates = new Map(raw.map((row) => [row.invoice_id, row.created_at_utc]));
 
     // Map and calculate payable amount for each invoice
     const mappedInvoices = await Promise.all(
@@ -574,6 +548,8 @@ export class MerchantInvoiceService {
         return {
           invoice_id: invoice.id,
           invoice_no: invoice.invoice_no,
+          created_at: creationDates.get(invoice.id),
+          status: invoice.invoice_status,
           merchant_name: invoice.merchant?.user?.full_name || 'N/A',
           merchant_phone: invoice.merchant?.user?.phone || 'N/A',
           total_parcels: invoice.total_parcels,
@@ -813,6 +789,10 @@ export class MerchantInvoiceService {
     invoice_status?: InvoiceStatus;
     order_status?: ParcelStatus;
     store_id?: string;
+    invoiceId?: string;
+    parcelId?: string;
+    customerPhone?: string;
+    dateField?: 'invoice' | 'parcel';
     from_date?: string;
     to_date?: string;
     search?: string;
@@ -826,6 +806,10 @@ export class MerchantInvoiceService {
       invoice_status,
       order_status,
       store_id,
+      invoiceId,
+      parcelId,
+      customerPhone,
+      dateField = 'parcel',
       from_date,
       to_date,
       search,
@@ -864,12 +848,29 @@ export class MerchantInvoiceService {
       queryBuilder.andWhere('parcel.store_id = :store_id', { store_id });
     }
 
+    if (invoiceId) {
+      queryBuilder.andWhere(invoiceReferenceCondition, { invoiceId });
+    }
+
+    if (parcelId) {
+      queryBuilder.andWhere(`(
+        parcel.id::text = LOWER(:parcelId) OR
+        UPPER(parcel.parcel_tx_id) = UPPER(:parcelId) OR
+        UPPER(parcel.tracking_number) = UPPER(:parcelId)
+      )`, { parcelId });
+    }
+
+    if (customerPhone) {
+      queryBuilder.andWhere('POSITION(:customerPhone IN parcel.customer_phone) > 0', { customerPhone });
+    }
+
+    const dateColumn = dateField === 'invoice' ? 'invoice.created_at' : 'parcel.created_at';
     if (from_date) {
-      queryBuilder.andWhere('parcel.created_at >= :from_date', { from_date });
+      queryBuilder.andWhere(`${dateColumn} >= :from_date`, { from_date });
     }
 
     if (to_date) {
-      queryBuilder.andWhere('parcel.created_at <= :to_date', { to_date });
+      queryBuilder.andWhere(`${dateColumn} <= :to_date`, { to_date });
     }
 
     if (search) {
@@ -912,7 +913,7 @@ export class MerchantInvoiceService {
       queryBuilder.orderBy('parcel.created_at', sort_order);
     }
 
-    queryBuilder.skip((page - 1) * limit).take(limit);
+    queryBuilder.addOrderBy('parcel.id', sort_order).offset((page - 1) * limit).limit(limit);
 
     const rows = await queryBuilder
       .select('parcel.id', 'parcel_id')
@@ -933,13 +934,14 @@ export class MerchantInvoiceService {
       .addSelect('parcel.cod_charge', 'cod_fee')
       .addSelect('parcel.weight_charge', 'weight_charge')
       .addSelect('parcel.total_charge', 'total_fee')
+      .addSelect('parcel.delivery_charge_applicable', 'delivery_charge_applicable')
       .addSelect('parcel.return_charge', 'return_charge')
       .addSelect('parcel.return_charge_applicable', 'return_charge_applicable')
       .addSelect('invoice.id', 'invoice_id')
       .addSelect('invoice.invoice_no', 'invoice_no')
       .addSelect('invoice.transaction_id', 'transaction_id')
       .addSelect('invoice.invoice_status', 'invoice_status')
-      .addSelect('invoice.created_at', 'invoice_date')
+      .addSelect("invoice.created_at AT TIME ZONE 'UTC'", 'invoice_date')
       .addSelect('invoice.paid_at', 'paid_at')
       .addSelect('invoice.merchant_id', 'merchant_id')
       .addSelect('payoutMethod.id', 'payment_method_id')
@@ -1002,6 +1004,7 @@ export class MerchantInvoiceService {
           cod_fee: Number(row.cod_fee) || 0,
           weight_charge: Number(row.weight_charge) || 0,
           total_fee: totalFee,
+          delivery_charge_applicable: row.delivery_charge_applicable,
           return_charge: returnCharge,
           receivable_amount: receivableAmount,
           currency: 'BDT',
@@ -1459,16 +1462,19 @@ export class MerchantInvoiceService {
 
       await queryRunner.commitTransaction();
 
-      // Record payment in merchant finance
+      // Record payment in merchant finance only when there is a payable balance.
       try {
-        await this.merchantFinanceService.recordInvoicePayment(
-          invoice.merchant_id,
-          Number(invoice.payable_amount),
-          invoice.id,
-          invoice.invoice_no,
-          dto.payment_reference || null,
-          adminUserId,
-        );
+        const payableAmount = Number(invoice.payable_amount);
+        if (payableAmount !== 0) {
+          await this.merchantFinanceService.recordInvoicePayment(
+            invoice.merchant_id,
+            payableAmount,
+            invoice.id,
+            invoice.invoice_no,
+            dto.payment_reference || null,
+            adminUserId,
+          );
+        }
       } catch (financeError) {
         this.logger.warn(
           `Failed to record payment in merchant finance for invoice ${invoice.invoice_no}: ${financeError.message}`,
@@ -1551,6 +1557,98 @@ export class MerchantInvoiceService {
     );
 
     return invoice;
+  }
+
+  async exportInvoiceParcels(
+    id: string,
+  ): Promise<{ buffer: Buffer; invoiceNo: string }> {
+    const invoice = await this.merchantInvoiceRepository.findOne({
+      where: { id },
+      select: { id: true, invoice_no: true },
+    });
+    if (!invoice) {
+      throw new NotFoundException('Invoice not found');
+    }
+
+    const parcels = await this.parcelRepository.find({
+      where: { invoice_id: invoice.id },
+      order: { created_at: 'ASC', id: 'ASC' },
+    });
+    const workbook = new ExcelJS.Workbook();
+    const sheet = workbook.addWorksheet('Invoice Parcels', {
+      views: [{ state: 'frozen', ySplit: 1 }],
+    });
+    sheet.columns = [
+      { header: 'Parcel ID', key: 'parcelId', width: 24 },
+      { header: 'Customer Name', key: 'name', width: 27 },
+      { header: 'Phone Number', key: 'phone', width: 21 },
+      { header: 'Address', key: 'address', width: 52 },
+      { header: 'Collectable Amount', key: 'collectable', width: 22 },
+      { header: 'Collected Amount', key: 'collected', width: 21 },
+      { header: 'Delivery Charge', key: 'delivery', width: 19 },
+      { header: 'COD Charge', key: 'cod', width: 17 },
+      { header: 'Weight Charge', key: 'weight', width: 18 },
+      { header: 'Return Charge', key: 'returnCharge', width: 18 },
+      { header: 'Discount', key: 'discount', width: 16 },
+      { header: 'Total Charge', key: 'total', width: 18 },
+      { header: 'Payable Amount', key: 'payable', width: 21 },
+    ];
+    sheet.autoFilter = 'A1:M1';
+    sheet.getColumn('phone').numFmt = '@';
+    sheet.getColumn('address').alignment = { wrapText: true, vertical: 'top' };
+    sheet.columns.slice(4).forEach((column) => {
+      column.numFmt = '"৳ "#,##0.00;-"৳ "#,##0.00';
+    });
+    const header = sheet.getRow(1);
+    header.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+    header.fill = {
+      type: 'pattern',
+      pattern: 'solid',
+      fgColor: { argb: 'FF9A3412' },
+    };
+
+    for (const parcel of parcels) {
+      const amounts =
+        this.invoiceCalculationService.calculateParcelBreakdown(parcel);
+      const delivery = amounts.delivery_charge_applicable
+        ? Number(parcel.delivery_charge) || 0
+        : 0;
+      const cod = amounts.delivery_charge_applicable
+        ? Number(parcel.cod_charge) || 0
+        : 0;
+      const weight = amounts.delivery_charge_applicable
+        ? Number(parcel.weight_charge) || 0
+        : 0;
+      const billedDelivery = amounts.delivery_charge_applicable
+        ? amounts.delivery_charge
+        : 0;
+      const returnCharge = amounts.return_charge_applicable
+        ? amounts.return_charge
+        : 0;
+      const discount = Math.max(0, delivery + cod + weight - billedDelivery);
+
+      sheet.addRow({
+        parcelId:
+          amounts.parcel_tx_id || amounts.tracking_number || amounts.parcel_id,
+        name: parcel.customer_name || '',
+        phone: parcel.customer_phone || '',
+        address: parcel.customer_address || '',
+        collectable: amounts.cod_amount,
+        collected: amounts.cod_collected,
+        delivery,
+        cod,
+        weight,
+        returnCharge,
+        discount: Number(discount.toFixed(2)),
+        total: Number((billedDelivery + returnCharge).toFixed(2)),
+        payable: Number(amounts.net_payable.toFixed(2)),
+      });
+    }
+
+    return {
+      buffer: Buffer.from(await workbook.xlsx.writeBuffer()),
+      invoiceNo: invoice.invoice_no,
+    };
   }
 
   /**
@@ -1696,37 +1794,7 @@ export class MerchantInvoiceService {
    * Get unpaid parcels grouped by store
    */
   async getUnpaidParcelsByStore(merchantId: string): Promise<any> {
-    // Terminal statuses that are eligible for invoicing
-    const terminalStatuses = [
-      ParcelStatus.DELIVERED,
-      ParcelStatus.PARTIAL_DELIVERY,
-      ParcelStatus.EXCHANGE,
-      ParcelStatus.PAID_RETURN,
-      ParcelStatus.RETURN_TO_MERCHANT,
-    ];
-
-    // Get all unpaid parcels for the merchant
-    const unpaidParcels = await this.parcelRepository.find({
-      where: {
-        merchant_id: merchantId,
-        invoice_id: IsNull(),
-        paid_to_merchant: false,
-        financial_status: FinancialStatus.PENDING,
-        status: In(terminalStatuses), // Only terminal statuses ready for invoicing
-      },
-      relations: ['store', 'merchant', 'merchant.user'],
-      order: {
-        delivered_at: 'DESC',
-      },
-    });
-
-    // Filter parcels that have money to pay or charges to collect
-    const eligibleParcels = unpaidParcels.filter((parcel) => {
-      const codCollected = Number(parcel.cod_collected_amount) || 0;
-      const hasDeliveryCharge = parcel.delivery_charge_applicable;
-      const hasReturnCharge = parcel.return_charge_applicable;
-      return codCollected > 0 || hasDeliveryCharge || hasReturnCharge;
-    });
+    const eligibleParcels = await this.getEligibleParcels(merchantId);
 
     // Group parcels by store
     const storeMap = new Map<string, any>();
@@ -1829,9 +1897,7 @@ export class MerchantInvoiceService {
 
   /**
    * Get merchant invoice eligibility list
-   * Shows merchants with unpaid parcels (paid_to_merchant = false) across their entire lifespan
-   * Combines delivered and returned parcels as total
-   * Similar to admin/merchants/clearance-list but with more details
+   * Shows merchants with parcels ready for a new invoice.
    */
   async getMerchantInvoiceEligibilityList(query: {
     page?: number;
@@ -1845,16 +1911,10 @@ export class MerchantInvoiceService {
   }> {
     const { page = 1, limit = 10, merchantId, search } = query;
 
-    // Build where clause - only unpaid parcels
-    const whereClause: any = { paid_to_merchant: false };
-    if (merchantId) {
-      whereClause.merchant_id = merchantId;
-    }
-
-    // Get ALL unpaid parcels (entire lifespan)
-    const unpaidParcels = await this.parcelRepository.find({
-      where: whereClause,
-    });
+    const eligibility = this.invoiceEligibleParcels()
+      .andWhere('parcel.merchant_id IS NOT NULL');
+    if (merchantId) eligibility.andWhere('parcel.merchant_id = :merchantId', { merchantId });
+    const unpaidParcels = await eligibility.getMany();
 
     // Group parcels by merchant_id
     const parcelsByMerchant = new Map<string, typeof unpaidParcels>();
@@ -1870,10 +1930,10 @@ export class MerchantInvoiceService {
     const merchantIds = Array.from(parcelsByMerchant.keys());
 
     // Fetch Merchant entities with User relation to get name, phone, and address
-    const merchants = await this.merchantRepository.find({
-      where: merchantIds.map((id) => ({ id })),
+    const merchants = merchantIds.length ? await this.merchantRepository.find({
+      where: { id: In(merchantIds) },
       relations: ['user'],
-    });
+    }) : [];
 
     // Create a map of merchant_id -> Merchant (with User)
     const merchantInfoMap = new Map<string, Merchant>();
@@ -1962,27 +2022,7 @@ export class MerchantInvoiceService {
         const totalParcel = deliveredParcels.length + returnedParcels.length;
 
         // Calculate totals
-        const totalCollectedAmount = parcels.reduce(
-          (sum, p) => sum + Number(p.cod_collected_amount || p.cod_amount || 0),
-          0,
-        );
-
-        const totalDeliveryCharge = parcels.reduce(
-          (sum, p) => sum + Number(p.delivery_charge || 0),
-          0,
-        );
-
-        const totalReturnCharge = parcels.reduce(
-          (sum, p) => sum + Number(p.return_charge || 0),
-          0,
-        );
-
-        // Total Transaction = Total COD Collected
-        const totalTransaction = totalCollectedAmount;
-
-        // Due amount = COD Collected - Delivery Charge - Return Charge
-        const dueAmount =
-          totalCollectedAmount - totalDeliveryCharge - totalReturnCharge;
+        const totals = this.invoiceCalculationService.calculateInvoiceTotals(parcels);
 
         return {
           merchant_id: data.merchant_id,
@@ -1992,11 +2032,11 @@ export class MerchantInvoiceService {
           total_parcel: totalParcel, // Delivered + Returned
           parcel_delivered: deliveredParcels.length,
           parcel_returned: returnedParcels.length,
-          total_transaction: totalTransaction,
-          total_collected_amount: totalCollectedAmount,
-          total_delivery_charge: totalDeliveryCharge,
-          total_return_charge: totalReturnCharge,
-          total_due_amount: dueAmount,
+          total_transaction: totals.total_cod_collected,
+          total_collected_amount: totals.total_cod_collected,
+          total_delivery_charge: totals.total_delivery_charges,
+          total_return_charge: totals.total_return_charges,
+          total_due_amount: totals.payable_amount,
         };
       },
     );
@@ -2457,7 +2497,7 @@ export class MerchantInvoiceService {
     );
 
     // Get eligible parcels that are NOT yet invoiced
-    const eligibleParcels = await this.getEligibleParcels(merchantUserId);
+    const eligibleParcels = merchant ? await this.getEligibleParcels(merchant.id) : [];
     const uninvoicedAmount = eligibleParcels.reduce((sum, parcel) => {
       const breakdown =
         this.invoiceCalculationService.calculateParcelBreakdown(parcel);
@@ -2577,23 +2617,28 @@ export class MerchantInvoiceService {
    * Get merchant payment history with pagination and filtering
    */
   async getMerchantPaymentHistory(
-    merchantUserId: string,
+    merchantId: string,
     query: {
       page?: number;
       limit?: number;
       from_date?: string;
       to_date?: string;
-      status?: 'PAID' | 'UNPAID' | 'PROCESSING';
+      status?: InvoiceStatus;
+      invoiceId?: string;
     },
   ): Promise<any> {
-    const { page = 1, limit = 10, from_date, to_date, status } = query;
+    const { page = 1, limit = 10, from_date, to_date, status, invoiceId } = query;
 
     // Build query
     const queryBuilder = this.merchantInvoiceRepository
       .createQueryBuilder('invoice')
       .leftJoinAndSelect('invoice.payoutMethod', 'payoutMethod')
       .leftJoinAndSelect('invoice.paidByUser', 'paidByUser')
-      .where('invoice.merchant_id = :merchantUserId', { merchantUserId });
+      .where('invoice.merchant_id = :merchantId', { merchantId });
+
+    if (invoiceId) {
+      queryBuilder.andWhere(invoiceReferenceCondition, { invoiceId });
+    }
 
     // Apply status filter
     if (status) {
@@ -2644,7 +2689,7 @@ export class MerchantInvoiceService {
     // Calculate summary for all matching invoices (not just current page)
     const allMatchingInvoices = await this.merchantInvoiceRepository
       .createQueryBuilder('invoice')
-      .where('invoice.merchant_id = :merchantUserId', { merchantUserId })
+      .where('invoice.merchant_id = :merchantId', { merchantId })
       .getMany();
 
     const summary = {
@@ -2733,7 +2778,7 @@ export class MerchantInvoiceService {
           );
 
         // Get eligible parcels not yet invoiced
-        const eligibleParcels = await this.getEligibleParcels(merchant.user_id);
+        const eligibleParcels = await this.getEligibleParcels(merchant.id);
         const uninvoicedAmount = eligibleParcels.reduce((sum, parcel) => {
           const breakdown =
             this.invoiceCalculationService.calculateParcelBreakdown(parcel);

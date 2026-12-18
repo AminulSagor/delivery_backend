@@ -6,6 +6,7 @@ import { Merchant } from '../merchant/entities/merchant.entity';
 import { Parcel } from '../parcels/entities/parcel.entity';
 import { ThirdPartyProvider } from '../third-party-providers/entities/third-party-provider.entity';
 import { CoverageArea } from '../coverage-areas/entities/coverage-area.entity';
+import { Hub } from '../hubs/entities/hub.entity';
 import { ReturnChargeConfiguration } from '../pricing/entities/return-charge-configuration.entity';
 import { CarrybeeJob } from './entities/carrybee-job.entity';
 import { CarrybeeAssignmentWorker } from '../workers/carrybee-assignment.worker';
@@ -28,6 +29,7 @@ import {
       Parcel,
       ThirdPartyProvider,
       CoverageArea,
+      Hub,
       ReturnChargeConfiguration,
       CarrybeeJob,
     ]),

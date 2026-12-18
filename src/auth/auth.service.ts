@@ -1,6 +1,10 @@
 import {
   BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  InternalServerErrorException,
   Injectable,
+  Logger,
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
@@ -29,10 +33,13 @@ import {
   ForgotPasswordDto,
   ResetPasswordDto,
 } from './dto/forgot-password.dto';
+import { UpdateOwnProfileDto } from './dto/update-own-profile.dto';
 import { MerchantFinanceService } from '../merchant-finance/merchant-finance.service';
 
 @Injectable()
 export class AuthService {
+  private readonly logger = new Logger(AuthService.name);
+
   constructor(
     private usersService: UsersService,
     @InjectRepository(Merchant)
@@ -52,6 +59,16 @@ export class AuthService {
     private configService: ConfigService,
     private merchantFinanceService: MerchantFinanceService,
   ) {}
+
+  private getJwtSecret(): string {
+    const secret = this.configService.get<string>('JWT_SECRET');
+    if (!secret?.trim() || secret === 'secret') {
+      throw new InternalServerErrorException(
+        'Authentication is not configured',
+      );
+    }
+    return secret;
+  }
 
   async login(loginDto: AuthLoginDto): Promise<{
     accessToken: string;
@@ -99,6 +116,11 @@ export class AuthService {
             'Your account has been permanently declined',
           );
         }
+        if (rider?.approval_status === 'PENDING') {
+          throw new UnauthorizedException(
+            'Your rider account is pending admin approval',
+          );
+        }
       }
 
       // Check if permanently declined (hub manager)
@@ -144,7 +166,7 @@ export class AuthService {
       // Verify refresh token
       const decoded = jwt.verify(
         refreshToken,
-        process.env.JWT_SECRET || 'secret',
+        this.getJwtSecret(),
       ) as { userId: string };
 
       // Find user and verify refresh token matches
@@ -165,7 +187,13 @@ export class AuthService {
         refreshToken: newRefreshToken,
       };
     } catch (error) {
-      throw new UnauthorizedException('Invalid or expired refresh token');
+      if (error instanceof UnauthorizedException) {
+        throw error;
+      }
+      if (error instanceof jwt.JsonWebTokenError) {
+        throw new UnauthorizedException('Invalid or expired refresh token');
+      }
+      throw error;
     }
   }
 
@@ -173,7 +201,7 @@ export class AuthService {
     try {
       const decoded = jwt.verify(
         refreshToken,
-        process.env.JWT_SECRET || 'secret',
+        this.getJwtSecret(),
       ) as { userId: string };
 
       const user = await this.usersService.findById(decoded.userId);
@@ -226,7 +254,7 @@ export class AuthService {
     const options: SignOptions = {
       expiresIn: '60d', // Set to 60 days for development and testing
     };
-    return jwt.sign(payload, process.env.JWT_SECRET || 'secret', options);
+    return jwt.sign(payload, this.getJwtSecret(), options);
   }
 
   private generateRefreshToken(user: User): string {
@@ -236,12 +264,12 @@ export class AuthService {
     const options: SignOptions = {
       expiresIn: (process.env.JWT_REFRESH_EXPIRES_IN || '7d') as any,
     };
-    return jwt.sign(payload, process.env.JWT_SECRET || 'secret', options);
+    return jwt.sign(payload, this.getJwtSecret(), options);
   }
 
   async validateToken(token: string): Promise<any> {
     try {
-      return jwt.verify(token, process.env.JWT_SECRET || 'secret');
+      return jwt.verify(token, this.getJwtSecret());
     } catch (error) {
       throw new UnauthorizedException('Invalid token');
     }
@@ -279,26 +307,78 @@ export class AuthService {
     return { message: 'Password changed successfully' };
   }
 
+  async updateOwnProfile(
+    userId: string,
+    dto: UpdateOwnProfileDto,
+  ): Promise<Pick<User, 'id' | 'full_name' | 'phone' | 'email' | 'role'>> {
+    const user = await this.usersService.findById(userId);
+    if (!user) throw new NotFoundException('User not found');
+    if (
+      user.role !== UserRole.ADMIN &&
+      user.role !== UserRole.HUB_MANAGER
+    ) {
+      throw new ForbiddenException('This account cannot update this profile');
+    }
+
+    const updates: Partial<User> = {};
+    if (dto.full_name !== undefined) {
+      updates.full_name = dto.full_name.trim();
+    }
+    if (dto.phone !== undefined) {
+      const phone = dto.phone.trim();
+      const existing = await this.usersService.findByPhone(phone);
+      if (existing && existing.id !== userId) {
+        throw new ConflictException('Phone number is already in use');
+      }
+      updates.phone = phone;
+    }
+    if (Object.keys(updates).length === 0) {
+      throw new BadRequestException('No profile changes were provided');
+    }
+
+    const updated = await this.usersService.update(userId, updates);
+    return {
+      id: updated.id,
+      full_name: updated.full_name,
+      phone: updated.phone,
+      email: updated.email,
+      role: updated.role,
+    };
+  }
+
   // ==========================================
   // 2. FORGOT PASSWORD (Generate OTP)
   // ==========================================
   async forgotPassword(
     dto: ForgotPasswordDto,
   ): Promise<{ message: string; devOtp?: string }> {
+    const neutralMessage =
+      'If an account matches this identifier, recovery instructions will be sent when a delivery channel is available.';
     const { identifier } = dto;
 
     // 1. Find User
     const user = await this.usersService.findByPhoneOrEmail(identifier);
-    if (!user) throw new NotFoundException('User not found');
+    if (!user) return { message: neutralMessage };
 
     // 2. Generate 6-digit OTP (or use default OTP if enabled)
     const defaultEnabled =
       this.configService
         .get<string>('OTP_DEFAULT_ENABLED', 'false')
         .toLowerCase() === 'true';
-    const otp = defaultEnabled
-      ? this.configService.get<string>('OTP_DEFAULT_VALUE', '1234')
-      : Math.floor(100000 + Math.random() * 900000).toString();
+    const configuredDefault = this.configService.get<string>(
+      'OTP_DEFAULT_VALUE',
+      '',
+    );
+    const hasValidDefault = /^\d{6}$/.test(configuredDefault);
+    if (defaultEnabled && !hasValidDefault) {
+      this.logger.warn(
+        'OTP_DEFAULT_ENABLED is set but OTP_DEFAULT_VALUE is not six digits; generating a random OTP.',
+      );
+    }
+    const otp =
+      defaultEnabled && hasValidDefault
+        ? configuredDefault
+        : Math.floor(100000 + Math.random() * 900000).toString();
     const expiresAt = new Date();
     expiresAt.setMinutes(expiresAt.getMinutes() + 5); // Expires in 5 minutes
 
@@ -331,13 +411,32 @@ export class AuthService {
       );
     }
 
-    await Promise.allSettled(promises);
+    const deliveryResults = await Promise.allSettled(promises);
+    const delivered = deliveryResults.some(
+      (result) =>
+        result.status === 'fulfilled' &&
+        (result.value === true ||
+          (typeof result.value === 'object' &&
+            result.value !== null &&
+            'success' in result.value &&
+            result.value.success === true)),
+    );
 
-    // For Development only (Remove in Production)
-    return {
-      message: 'OTP sent successfully',
-      // devOtp: process.env.NODE_ENV === 'development' ? otp : undefined,
-    };
+    if (!delivered) {
+      try {
+        await this.usersService.clearOtp(user.id);
+      } catch (error) {
+        this.logger.error(
+          'Could not clear an undelivered password recovery OTP.',
+          error instanceof Error ? error.stack : undefined,
+        );
+      }
+      this.logger.warn(
+        'Password recovery notification was not delivered through any configured channel.',
+      );
+    }
+
+    return { message: neutralMessage };
   }
 
   // ==========================================
@@ -349,17 +448,16 @@ export class AuthService {
     // 1. Find User
     const user = await this.usersService.findByPhoneOrEmail(identifier);
     if (!user) {
-      throw new NotFoundException('User not found');
+      throw new BadRequestException('Invalid or expired reset code');
     }
 
     // 2. Validate OTP
-    if (user.reset_otp !== otp) {
-      throw new BadRequestException('Invalid OTP');
-    }
-
-    // 3. Validate Expiry
-    if (!user.reset_otp_expires || new Date() > user.reset_otp_expires) {
-      throw new BadRequestException('OTP has expired');
+    if (
+      user.reset_otp !== otp ||
+      !user.reset_otp_expires ||
+      new Date() > user.reset_otp_expires
+    ) {
+      throw new BadRequestException('Invalid or expired reset code');
     }
 
     // 4. Hash New Password

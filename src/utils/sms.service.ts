@@ -150,8 +150,12 @@ export class SmsService {
   public async sendSms(
     to: string,
     message: string,
+    options?: { requireDelivery?: boolean },
   ): Promise<{ success: boolean; requestId?: number; message: string }> {
     if (!this.smsEnabled) {
+      if (options?.requireDelivery) {
+        return { success: false, message: 'SMS delivery is disabled' };
+      }
       this.logger.log(`[STUB] Would send SMS to ${to}: ${message}`);
       return {
         success: true,
@@ -195,6 +199,7 @@ export class SmsService {
       // Send request
       const response = await fetch(this.apiUrl, {
         method: 'POST',
+        signal: options?.requireDelivery ? AbortSignal.timeout(10000) : undefined,
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
         },

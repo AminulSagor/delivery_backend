@@ -270,4 +270,17 @@ Example response (200):
 
 ---
 
-File: [docs/RIDERS_PARCELS_API.md](docs/RIDERS_PARCELS_API.md)
+## Rider Dashboard reads and Support
+
+These routes use the signed-in `RIDER` identity.
+
+| Route | Response and filters |
+| --- | --- |
+| `GET /riders/dashboard` | Open assignments and completions for the current Asia/Dhaka day. Pickup fields include `pending_pickups`, `completed_pickups` and `total_pickups`, in request units. Open tasks can carry over from earlier days. |
+| `GET /riders/finance/summary` | Today's COD, earnings, settlement and period parcel counts. Optional paired `startDate` and `endDate` apply to the parcel counts. `/riders/summary` retains the same response. |
+| `GET /riders/finance/summary/breakdown` | Required `metric`, optional paired dates, `page` (default 1), `limit` (default 20, max 100) and `search` (up to 100 characters). Returns `data.metric`, `item_type`, `date_range`, `total`, `list_count`, `items` and `pagination`. |
+| `GET /riders/profile` | The Rider Support contact uses `data.hub.manager_phone` from the assigned Hub. |
+| `GET /riders/profile/payout-methods/available` | Available provider types in `data.available_methods`. |
+| `POST /riders/rider-support/emergency` | Accepts `type` such as `VEHICLE_BREAKDOWN`. Persists a `PENDING` record scoped to the signed-in rider and that rider's assigned Hub. The HTTP 201 response confirms persistence. |
+
+The Parcel Summary metrics are `delivered`, `partially_delivered`, `return`, `paid_return`, `pickup`, `exchanged`, `return_to_merchant` and `price_change`. Both summary reads use inclusive Asia/Dhaka calendar dates. Omitted dates cover the rider's creation day through today. Search matches parcel identifiers and recipient/contact/address details or pickup request code and store details on the selected metric. Search is applied before pagination and totals. For Pickup, `total` counts the collected parcels on completed requests and `list_count` counts those requests. For parcel metrics, both fields count matching parcels. The `price_change` view keeps its existing latest recorded price change and current-assignee definition.

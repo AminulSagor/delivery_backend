@@ -6,7 +6,15 @@ import {
   Logger,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, DataSource, In } from 'typeorm';
+import {
+  Repository,
+  DataSource,
+  In,
+  Not,
+  Raw,
+  QueryFailedError,
+} from 'typeorm';
+import { randomUUID } from 'node:crypto';
 import { AdminAccount } from '../entities/admin-account.entity';
 import { AdminAccountStatement } from '../entities/admin-account-statement.entity';
 import {
@@ -14,6 +22,7 @@ import {
   UpdateAdminAccountDto,
 } from '../dto/create-admin-account.dto';
 import {
+  AccountProviderType,
   AccountReferenceType,
   AccountTransactionType,
 } from 'src/common/enums/account-type.enum';
@@ -31,6 +40,8 @@ import {
 } from '../../common/enums/finance-transaction-type.enum';
 import { MerchantFinance } from '../../merchant-finance/entities/merchant-finance.entity';
 import { MerchantFinanceTransaction } from '../../merchant-finance/entities/merchant-finance-transaction.entity';
+
+const MOBILE_PROVIDERS = [AccountProviderType.BKASH, AccountProviderType.NAGAD];
 
 @Injectable()
 export class AdminAccountsService {
@@ -58,12 +69,21 @@ export class AdminAccountsService {
     dto: CreateAdminAccountDto,
     userId: string,
   ): Promise<AdminAccount> {
-    const existing = await this.accountRepo.findOne({
-      where: { account_number: dto.account_number },
-    });
-    if (existing) {
-      throw new ConflictException('Account number already exists');
+    const { opening_balance, ...fields } = dto;
+    const openingBalance = opening_balance ?? 0;
+    const isCash = fields.provider_type === AccountProviderType.CASH;
+    const accountNumber = this.normalizeAccountNumber(
+      fields.provider_type,
+      fields.account_number ?? (isCash ? `CASH-${randomUUID()}` : ''),
+    );
+    const holder = fields.account_holder_name?.trim() ?? '';
+    if (!isCash && !holder) {
+      throw new BadRequestException('Account holder name is required');
     }
+    await this.assertAccountNumberAvailable(
+      fields.provider_type,
+      accountNumber,
+    );
 
     const queryRunner = this.dataSource.createQueryRunner();
     await queryRunner.connect();
@@ -72,8 +92,10 @@ export class AdminAccountsService {
     try {
       // 1. Create Account
       const account = queryRunner.manager.create(AdminAccount, {
-        ...dto,
-        current_balance: dto.opening_balance || 0,
+        ...fields,
+        account_number: accountNumber,
+        account_holder_name: holder,
+        current_balance: openingBalance,
       });
       const savedAccount = await queryRunner.manager.save(
         AdminAccount,
@@ -81,14 +103,14 @@ export class AdminAccountsService {
       );
 
       // 2. Record Opening Balance if > 0
-      if (dto.opening_balance && dto.opening_balance > 0) {
+      if (openingBalance > 0) {
         const statement = queryRunner.manager.create(AdminAccountStatement, {
           account_id: savedAccount.id,
           type: AccountTransactionType.CREDIT,
-          credit_amount: dto.opening_balance,
+          credit_amount: openingBalance,
           debit_amount: 0,
           balance_before: 0,
-          balance_after: dto.opening_balance,
+          balance_after: openingBalance,
           description: 'Opening Balance',
           reference_type: AccountReferenceType.OPENING_BALANCE,
           created_by_id: userId,
@@ -100,6 +122,7 @@ export class AdminAccountsService {
       return savedAccount;
     } catch (err) {
       await queryRunner.rollbackTransaction();
+      this.rethrowAccountNumberConflict(err);
       throw err;
     } finally {
       await queryRunner.release();
@@ -128,7 +151,7 @@ export class AdminAccountsService {
 
     if (search) {
       qb.andWhere(
-        '(account.account_name ILIKE :search OR account.account_number ILIKE :search OR account.provider_type ILIKE :search)',
+        '(account.account_name ILIKE :search OR account.account_number ILIKE :search OR CAST(account.provider_type AS text) ILIKE :search)',
         { search: `%${search}%` },
       );
     }
@@ -159,25 +182,101 @@ export class AdminAccountsService {
 
   async update(id: string, dto: UpdateAdminAccountDto): Promise<AdminAccount> {
     const account = await this.findOne(id);
+    const changes = { ...dto };
+    delete changes.opening_balance;
+    delete changes['current_balance'];
+    const provider = dto.provider_type ?? account.provider_type;
+    if (dto.provider_type == null) delete changes.provider_type;
+    if (dto.account_holder_name == null) delete changes.account_holder_name;
+    const providerChanged = provider !== account.provider_type;
 
-    // Prevent duplicate account number if changed
-    if (dto.account_number && dto.account_number !== account.account_number) {
-      const existing = await this.accountRepo.findOne({
-        where: { account_number: dto.account_number },
-      });
-      if (existing)
-        throw new ConflictException('Account number already exists');
+    if (providerChanged || dto.account_number != null) {
+      const number = this.normalizeAccountNumber(
+        provider,
+        dto.account_number ?? account.account_number,
+      );
+      if (providerChanged || number !== account.account_number) {
+        await this.assertAccountNumberAvailable(provider, number, id);
+      }
+      changes.account_number = number;
+    } else {
+      delete changes.account_number;
     }
 
-    // Protect balance from direct update
-    // Balance can only be changed via transactions/transfers
-    if ('current_balance' in dto || 'opening_balance' in dto) {
-      delete dto['current_balance'];
-      delete dto['opening_balance'];
+    if (
+      providerChanged &&
+      provider !== AccountProviderType.CASH &&
+      !(dto.account_holder_name ?? account.account_holder_name)?.trim()
+    ) {
+      throw new BadRequestException('Account holder name is required');
     }
 
-    Object.assign(account, dto);
-    return this.accountRepo.save(account);
+    if (!Object.keys(changes).length) return account;
+    try {
+      // Patch only supplied fields so a concurrent ledger write keeps its balance.
+      await this.accountRepo.update(id, changes);
+    } catch (err) {
+      this.rethrowAccountNumberConflict(err);
+      throw err;
+    }
+    return this.findOne(id);
+  }
+
+  private normalizeAccountNumber(provider: AccountProviderType, value: string) {
+    if (!MOBILE_PROVIDERS.includes(provider)) {
+      const number = value.trim();
+      if (!number) throw new BadRequestException('Account number is required');
+      return number;
+    }
+
+    const number = value
+      .replace(/[\s()-]/g, '')
+      .replace(/^(?:\+?88|0088)(?=01)/, '');
+    if (!/^01[3-9]\d{8}$/.test(number)) {
+      throw new BadRequestException('Enter a valid Bangladesh wallet number');
+    }
+    return number;
+  }
+
+  private async assertAccountNumberAvailable(
+    provider: AccountProviderType,
+    accountNumber: string,
+    excludeId?: string,
+  ) {
+    const scope = excludeId ? { id: Not(excludeId) } : {};
+    const exact = { ...scope, account_number: accountNumber };
+    const where = MOBILE_PROVIDERS.includes(provider)
+      ? [
+          exact,
+          {
+            ...scope,
+            provider_type: In(MOBILE_PROVIDERS),
+            account_number: Raw(
+              (column) =>
+                `regexp_replace(${column}, '[^0-9]', '', 'g') IN (:...walletNumbers)`,
+              {
+                walletNumbers: [
+                  accountNumber,
+                  `88${accountNumber}`,
+                  `0088${accountNumber}`,
+                ],
+              },
+            ),
+          },
+        ]
+      : exact;
+    if (await this.accountRepo.findOne({ where })) {
+      throw new ConflictException('Account number already exists');
+    }
+  }
+
+  private rethrowAccountNumberConflict(error: unknown) {
+    if (
+      error instanceof QueryFailedError &&
+      error.driverError?.code === '23505'
+    ) {
+      throw new ConflictException('Account number already exists');
+    }
   }
 
   async remove(id: string): Promise<{ message: string }> {
@@ -370,7 +469,7 @@ export class AdminAccountsService {
 
     const [items, total] = await this.statementRepo.findAndCount({
       where: { account_id: accountId },
-      order: { created_at: 'DESC' },
+      order: { created_at: 'DESC', id: 'DESC' },
       skip,
       take: limit,
     });

@@ -1,4 +1,6 @@
 import { BadRequestException } from '@nestjs/common';
+import { PickupRequestStatus } from '../common/enums/pickup-request-status.enum';
+import { ParcelStatus } from '../parcels/entities/parcel.entity';
 import { StoreStatus } from '../stores/entities/store.entity';
 import { PickupRequestsService } from './pickup-requests.service';
 
@@ -48,6 +50,66 @@ describe('PickupRequestsService store availability', () => {
     expect(
       (service as any).pickupRequestRepository.findOne,
     ).not.toHaveBeenCalled();
+  });
+});
+
+describe('PickupRequestsService rider pickup tabs', () => {
+  const report = {
+    id: 'reported',
+    status: PickupRequestStatus.CONFIRMED,
+    assigned_rider_id: 'rider',
+    picked_up_count: 2,
+  };
+
+  function fixture() {
+    const query = {
+      leftJoinAndSelect: jest.fn().mockReturnThis(),
+      leftJoin: jest.fn().mockReturnThis(),
+      where: jest.fn().mockReturnThis(),
+      orWhere: jest.fn().mockReturnThis(),
+      orderBy: jest.fn().mockReturnThis(),
+      getMany: jest.fn().mockResolvedValue([report]),
+    };
+    const repository = {
+      createQueryBuilder: jest.fn().mockReturnValue(query),
+      find: jest.fn().mockResolvedValue([]),
+      findOne: jest.fn().mockResolvedValue(report),
+    };
+    const service = Object.create(PickupRequestsService.prototype) as PickupRequestsService;
+    (service as any).pickupRequestRepository = repository;
+    return { service, query, repository };
+  }
+
+  it('lists count reports under Completed and keeps earlier pickups only while a parcel still needs to be received', async () => {
+    const { service, query } = fixture();
+    await expect(service.getRiderPickups('rider', undefined, 'completed')).resolves.toEqual([report]);
+    expect(query.orWhere).toHaveBeenCalledWith(
+      expect.stringContaining('pickup.picked_up_count > 0'),
+      { confirmed: PickupRequestStatus.CONFIRMED },
+    );
+    expect(query.leftJoin).toHaveBeenCalledWith(
+      'pickup.parcels', 'parcel', 'parcel.status = :parcelStatus AND parcel.received_at IS NULL',
+      { parcelStatus: ParcelStatus.PICKED_UP },
+    );
+    expect(query.where).toHaveBeenCalledWith(
+      expect.stringContaining('parcel.id IS NOT NULL'),
+      { pickedUp: PickupRequestStatus.PICKED_UP, riderId: 'rider' },
+    );
+  });
+
+  it('excludes already reported pickups from Pending', async () => {
+    const { service, repository } = fixture();
+    await service.getRiderPickups('rider', undefined, 'pending');
+    expect(repository.find).toHaveBeenCalledWith(expect.objectContaining({
+      where: { assigned_rider_id: 'rider', status: PickupRequestStatus.CONFIRMED, picked_up_count: 0 },
+    }));
+  });
+
+  it('opens a count report from Completed for the reporting rider only', async () => {
+    const { service } = fixture();
+    await expect(service.getRiderPickupDetail('reported', 'rider', 'completed')).resolves.toEqual(report);
+    await expect(service.getRiderPickupDetail('reported', 'rider', 'pending')).rejects.toThrow();
+    await expect(service.getRiderPickupDetail('reported', 'another-rider', 'completed')).rejects.toThrow();
   });
 });
 

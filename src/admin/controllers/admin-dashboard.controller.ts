@@ -15,6 +15,7 @@ import {
   AdminDashboardFlowQueryDto,
   AdminDashboardLifetimeQueryDto,
   AdminDashboardOverviewQueryDto,
+  AdminDashboardRiderQueryDto,
 } from '../dto/admin-dashboard-query.dto';
 import { AdminDashboardService } from '../services/admin-dashboard.service';
 
@@ -51,6 +52,16 @@ export class AdminDashboardController {
       success: true,
       data: await this.dashboardService.getPendingActions(),
       message: 'Admin dashboard pending actions retrieved successfully',
+    };
+  }
+
+  @Get('rider-status')
+  @HttpCode(HttpStatus.OK)
+  async getRiderStatus(@Query() query: AdminDashboardRiderQueryDto) {
+    return {
+      success: true,
+      data: await this.dashboardService.getRiderStatus(query),
+      message: 'Admin dashboard rider status retrieved successfully',
     };
   }
 

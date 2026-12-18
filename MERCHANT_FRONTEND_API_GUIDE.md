@@ -198,6 +198,8 @@ GET /parcels/lifetime-summary
 
 Short summary:
 - Returns lifetime or date-range parcel summary by status buckets.
+- `partially_delivered.amount` sums actual collected COD for parcels in `PARTIAL_DELIVERY`.
+- `return_amount` sums the original COD amounts for the same parcels used in `return_percentage`: `RETURNED`, `RETURNED_TO_HUB`, `RETURN_TO_MERCHANT`, and `PAID_RETURN`.
 
 Query filters:
 - startDate: YYYY-MM-DD (optional)
@@ -218,18 +220,16 @@ Success response example:
 {
   "success": true,
   "data": {
-    "summary": {
-      "new_parcels": { "count": 200, "amount": 320000 },
-      "pickup": { "count": 160, "amount": 260000 },
-      "in_transit": { "count": 48, "amount": 79000 },
-      "assigned": { "count": 55, "amount": 86000 },
-      "out_for_delivery": { "count": 30, "amount": 47000 },
-      "delivered": { "count": 510, "amount": 825000 },
-      "delivery_rescheduled": { "count": 22, "amount": 34000 },
-      "returned": { "count": 60, "amount": 90000 },
-      "cancelled": { "count": 11, "amount": 12000 }
-    },
-    "total": { "count": 1096, "amount": 1753000 }
+    "total_parcel": { "count": 16, "amount": 43250 },
+    "delivered": { "count": 1, "amount": 3210 },
+    "partially_delivered": { "count": 1, "amount": 2000 },
+    "paid_return": { "count": 0, "amount": 0 },
+    "exchange": { "count": 0, "amount": 0 },
+    "pending_delivery": { "count": 12, "amount": 30930 },
+    "return_percentage": 12.5,
+    "return_amount": 4160,
+    "pending_return": { "count": 1, "amount": 4160 },
+    "return_to_merchant": { "count": 1, "amount": 0 }
   },
   "message": "Lifetime parcel summary retrieved successfully"
 }

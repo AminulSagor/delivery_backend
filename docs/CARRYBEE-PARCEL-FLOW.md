@@ -4,7 +4,7 @@ This document describes the role of the Carrybee-related endpoints in this servi
 
 ## Overview
 
-- Purpose: assign parcels to Carrybee (third-party delivery), ensure stores are synced with Carrybee, and handle Carrybee webhooks updating parcel status and financial fields.
+- Assign parcels to Carrybee, support explicit merchant store sync, and handle Carrybee webhooks updating parcel status and financial fields.
 - Primary actors / roles:
   - `HUB_MANAGER`: allowed to list parcels for assignment and to assign parcels to Carrybee.
   - `MERCHANT` / `ADMIN`: allowed to sync stores and access location endpoints.
@@ -19,9 +19,9 @@ This document describes the role of the Carrybee-related endpoints in this servi
 
 - `POST /carrybee/parcels/:parcelId/assign`
   - Guard: `JwtAuthGuard`, `RolesGuard`
-  - Roles: `HUB_MANAGER`
+  - Roles: `HUB_MANAGER`, `ADMIN`
   - Body DTO: `AssignToCarrybeeDto`
-  - Behavior: validate parcel + store + provider, auto-sync store if required, create Carrybee order, update `Parcel` entity.
+  - Validates the parcel, its local store, and the provider. Creates the order using the configured Carrybee assignment store, then updates the parcel.
   - Success response example:
 
 ```json
@@ -36,9 +36,9 @@ This document describes the role of the Carrybee-related endpoints in this servi
 
 - `POST /carrybee/parcels/assign/carrybee` (bulk)
   - Guard: `JwtAuthGuard`, `RolesGuard`
-  - Roles: `HUB_MANAGER`
+  - Roles: `HUB_MANAGER`, `ADMIN`
   - Body DTO: `AssignParcelToCarrybeeDto` (array of `parcel_ids`, `provider_id`, optional `notes`)
-  - Response: { success: [...], failed: [...] }
+  - Response is `{ success: true, data: { success: [...], failed: [...] }, message }`. A processed request may have failed parcels, each with `parcel_id` and `reason`. Use `data.success` to identify successful assignments.
 
 - `POST /carrybee/stores/:storeId/sync`
   - Guard: `JwtAuthGuard`, `RolesGuard`
@@ -84,11 +84,11 @@ See the concrete DTO implementations in:
 Before a parcel is assigned to Carrybee the service performs the following checks (see `src/carrybee/carrybee.service.ts`):
 
 1. Parcel exists (404 if not found).
-2. Parcel belongs to the caller's hub (current_hub_id or store.hub_id).
+2. For a Hub Manager, the hub has third-party delivery enabled and the parcel belongs to the hub (`current_hub_id` or `store.hub_id`).
 3. Parcel status must be `IN_HUB`.
 4. Parcel must not already be assigned to a rider or to Carrybee.
 5. Provider validation: provided `provider_id` must exist and be active and must be Carrybee (provider_code === 'CARRYBEE'). If omitted, the active Carrybee provider is auto-selected.
-6. Store must exist; if not synced with Carrybee the service will auto-sync the store (calls `internalSyncStore`) — but auto-sync requires the store to have Carrybee location IDs (`carrybee_city_id`, `carrybee_zone_id`, `carrybee_area_id`) and address fields (`district`, `thana`, `area`). If missing, client must update store before assignment.
+6. The parcel has a local merchant store. Its name is included in the order instructions. Both assignment routes use the configured Carrybee store and can assign parcels whose merchant stores have no Carrybee mapping.
 7. Parcel weight must be present and > 0. Weight is converted to grams with `convertWeightToGrams`.
 8. COD amount must be <= 100000 (Carrybee limit).
 9. Customer phone is normalized via `formatPhoneForCarrybee`.
@@ -97,7 +97,7 @@ Before a parcel is assigned to Carrybee the service performs the following check
 12. Recipient address length constrained (10–200 chars).
 13. Recipient name length constrained (2–99 chars).
 
-If any check fails the service throws `BadRequestException` with a descriptive message.
+Parcel-specific failures are returned directly for single assignment and appear in `data.failed` for bulk assignment.
 
 ## What the service sends to Carrybee (order payload)
 
@@ -122,7 +122,7 @@ The order payload contains fields similar to:
 }
 ```
 
-Note: `store_id` is Carrybee store ID (numeric). The service will attempt to create or fetch the Carrybee store before creating the order.
+Both assignment routes use `CARRYBEE_ASSIGNMENT_STORE_ID` as the provider `store_id`. Configure it with the registered Carrybee pickup store for the active provider environment. The recipient's city, zone, and area are resolved from the parcel independently of this pickup store.
 
 ## Entity updates on success
 
@@ -137,7 +137,7 @@ On successful assignment the `Parcel` entity is updated as follows (see `src/par
 - `assigned_to_carrybee_at` => timestamp
 - `admin_notes` => appended when `notes` provided
 
-Store fields updated on store sync:
+The explicit store-sync endpoint and store-sync jobs use merchant store location IDs and update these fields:
 
 - `store.carrybee_store_id` => numeric Carrybee store id
 - `store.is_carrybee_synced` => true
@@ -159,7 +159,7 @@ Store fields updated on store sync:
 
 - Common failure reasons when creating orders:
   - Invalid Carrybee base URL or credentials (check env vars: `CARRYBEE_SANDBOX_BASE_URL`, `CARRYBEE_SANDBOX_CLIENT_ID`, `CARRYBEE_SANDBOX_CLIENT_SECRET`, `CARRYBEE_SANDBOX_CLIENT_CONTEXT`).
-  - Missing Carrybee store mapping or missing store location IDs.
+  - Missing `CARRYBEE_ASSIGNMENT_STORE_ID` or required recipient location IDs.
   - Payload validation failures (phone/address/name/weight/COD limits).
 
 When a Carrybee API call fails the service logs the axios error (`error.response?.data`) and rethrows a `BadRequestException` with the error message.

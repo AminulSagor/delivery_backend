@@ -50,15 +50,32 @@ export class RiderFinanceController {
       await this.riderFinanceService.getFinanceSummaryBreakdownByUserId(
         user.userId,
         query.metric,
-        query.startDate ? new Date(query.startDate) : undefined,
-        query.endDate ? new Date(query.endDate) : undefined,
+        query.startDate,
+        query.endDate,
         query.page,
         query.limit,
+        query.search,
       );
 
     const dataItems =
       breakdown.item_type === 'parcel'
-        ? breakdown.items.map(toParcelListItem)
+        ? breakdown.items.map((parcel) =>
+            toParcelListItem({
+              ...parcel,
+              assigned_rider_id:
+                parcel.assigned_rider_id === user.riderId
+                  ? parcel.assigned_rider_id
+                  : null,
+              assignedRider:
+                parcel.assigned_rider_id === user.riderId
+                  ? parcel.assignedRider
+                  : null,
+              rider_action_rider_id:
+                parcel.rider_action_rider_id === user.riderId
+                  ? parcel.rider_action_rider_id
+                  : null,
+            }),
+          )
         : breakdown.items.map((pickup: any) => ({
             ...toPickupRequestListItem(pickup),
             picked_up_count: pickup.picked_up_count ?? 0,
@@ -92,8 +109,8 @@ export class RiderFinanceController {
   ) {
     const data = await this.riderFinanceService.getFinanceSummaryByUserId(
       user.userId,
-      startDate ? new Date(startDate) : undefined,
-      endDate ? new Date(endDate) : undefined,
+      startDate,
+      endDate,
     );
 
     return {

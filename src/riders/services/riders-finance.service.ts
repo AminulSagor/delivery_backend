@@ -1,16 +1,46 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, Between, In } from 'typeorm';
+import {
+  Repository,
+  Between,
+  In,
+  ObjectLiteral,
+  SelectQueryBuilder,
+} from 'typeorm';
 import { Rider } from '../entities/rider.entity';
 import { Parcel, ParcelStatus } from '../../parcels/entities/parcel.entity';
 import { PickupRequest } from '../../pickup-requests/entities/pickup-request.entity';
+import { RiderSettlement } from '../../hubs/entities/rider-settlement.entity';
 import { PickupRequestStatus } from '../../common/enums/pickup-request-status.enum';
-import { startOfDay, endOfDay, subDays } from 'date-fns';
+import { subDays } from 'date-fns';
 import {
   getDhakaMonthToDateRange,
   getDhakaTodayRange,
 } from '../../common/utils/dhaka-date.util';
 import { RiderFinanceSummaryMetric } from '../dto/rider-finance-summary-breakdown-query.dto';
+import { ParcelTrackingEvent } from '../../parcels/entities/parcel-tracking-event.entity';
+import { ParcelTrackingActorType } from '../../parcels/parcel-tracking.types';
+
+const PARCEL_METRIC_STATUS = {
+  [RiderFinanceSummaryMetric.DELIVERED]: ParcelStatus.DELIVERED,
+  [RiderFinanceSummaryMetric.PARTIALLY_DELIVERED]:
+    ParcelStatus.PARTIAL_DELIVERY,
+  [RiderFinanceSummaryMetric.EXCHANGED]: ParcelStatus.EXCHANGE,
+  [RiderFinanceSummaryMetric.RETURN]: ParcelStatus.RETURNED,
+  [RiderFinanceSummaryMetric.PAID_RETURN]: ParcelStatus.PAID_RETURN,
+  [RiderFinanceSummaryMetric.RETURN_TO_MERCHANT]:
+    ParcelStatus.RETURN_TO_MERCHANT,
+};
+
+type ParcelMetric = Exclude<
+  RiderFinanceSummaryMetric,
+  RiderFinanceSummaryMetric.PICKUP
+>;
+type DateRange = { summaryStart: Date; summaryEnd: Date };
 
 @Injectable()
 export class RiderFinanceService {
@@ -21,12 +51,14 @@ export class RiderFinanceService {
     private parcelRepository: Repository<Parcel>,
     @InjectRepository(PickupRequest)
     private pickupRequestRepository: Repository<PickupRequest>,
+    @InjectRepository(RiderSettlement)
+    private riderSettlementRepository: Repository<RiderSettlement>,
   ) {}
 
   async getFinanceSummaryByUserId(
     userId: string,
-    startDate?: Date,
-    endDate?: Date,
+    startDate?: string | Date,
+    endDate?: string | Date,
   ) {
     const rider = await this.riderRepository.findOne({
       where: { user_id: userId },
@@ -39,10 +71,11 @@ export class RiderFinanceService {
   async getFinanceSummaryBreakdownByUserId(
     userId: string,
     metric: RiderFinanceSummaryMetric,
-    startDate?: Date,
-    endDate?: Date,
+    startDate?: string | Date,
+    endDate?: string | Date,
     page: number = 1,
     limit: number = 20,
+    search?: string,
   ) {
     const rider = await this.riderRepository.findOne({
       where: { user_id: userId },
@@ -59,15 +92,25 @@ export class RiderFinanceService {
       endDate,
       page,
       limit,
+      search,
     );
   }
 
-  async getFinanceSummary(riderId: string, startDate?: Date, endDate?: Date) {
+  async getFinanceSummary(
+    riderId: string,
+    startDate?: string | Date,
+    endDate?: string | Date,
+  ) {
     // Validate Rider
     const rider = await this.riderRepository.findOne({
       where: { id: riderId },
     });
     if (!rider) throw new NotFoundException('Rider not found');
+    const { summaryStart, summaryEnd } = this.resolveSummaryDateRange(
+      startDate,
+      endDate,
+      rider.created_at,
+    );
 
     const { start: todayStart, end: todayEnd } = getDhakaTodayRange();
     const { start: monthStart } = getDhakaMonthToDateRange();
@@ -105,6 +148,10 @@ export class RiderFinanceService {
       todayStart,
       todayEnd,
     );
+    const latestSettlement = await this.riderSettlementRepository.findOne({
+      where: { rider_id: riderId, hub_id: rider.hub_id },
+      order: { settled_at: 'DESC', created_at: 'DESC' },
+    });
 
     // 5. Tasks for today cards (pickups + deliveries + today's returned parcels)
     const tasksForToday = await this.calculateTasksForToday(
@@ -113,12 +160,7 @@ export class RiderFinanceService {
       todayEnd,
     );
 
-    // 6. Detailed Summary (Default last 90 days inclusive, or Custom Date Range)
-    const { summaryStart, summaryEnd } = this.resolveSummaryDateRange(
-      startDate,
-      endDate,
-      rider.created_at,
-    );
+    // 6. Detailed summary for the selected Bangladesh calendar dates
     const detailedSummary = await this.calculateDetailedSummary(
       riderId,
       summaryStart,
@@ -170,6 +212,7 @@ export class RiderFinanceService {
       },
       lifetime_cash_collection_30_days: lifetimeCashCollection,
       cod_summary_today: codSummary,
+      cash_settlement_due: Number(latestSettlement?.new_due_amount ?? 0),
       summary: {
         date_range: {
           start: summaryStart,
@@ -183,221 +226,174 @@ export class RiderFinanceService {
   async getFinanceSummaryBreakdown(
     riderId: string,
     metric: RiderFinanceSummaryMetric,
-    startDate?: Date,
-    endDate?: Date,
-    page: number = 1,
-    limit: number = 20,
+    startDate?: string | Date,
+    endDate?: string | Date,
+    page = 1,
+    limit = 20,
+    search?: string,
   ) {
     const rider = await this.riderRepository.findOne({
       where: { id: riderId },
     });
+    if (!rider) throw new NotFoundException('Rider not found');
 
-    if (!rider) {
-      throw new NotFoundException('Rider not found');
-    }
-
-    const safePage = Math.max(1, Number(page) || 1);
-    const safeLimit = Math.min(100, Math.max(1, Number(limit) || 20));
-    const skip = (safePage - 1) * safeLimit;
-
-    const { summaryStart, summaryEnd } = this.resolveSummaryDateRange(
+    const range = this.resolveSummaryDateRange(
       startDate,
       endDate,
       rider.created_at,
     );
+    const offset = (page - 1) * limit;
+    const date_range = { start: range.summaryStart, end: range.summaryEnd };
+    const term = search?.trim();
 
     if (metric === RiderFinanceSummaryMetric.PICKUP) {
-      const pickupWhere = {
-        completed_by_rider_id: riderId,
-        status: PickupRequestStatus.PICKED_UP,
-        picked_up_at: Between(summaryStart, summaryEnd),
-      };
+      const query = this.pickupHistoryQuery(riderId, range)
+        .leftJoinAndSelect('pickup.store', 'store')
+        .leftJoinAndSelect('pickup.assignedRider', 'assignedRider')
+        .leftJoinAndSelect('assignedRider.user', 'riderUser');
+      if (term) {
+        query.andWhere(
+          `(${[
+            'pickup.request_code',
+            'store.business_name',
+            'store.phone_number',
+            'store.business_address',
+          ]
+            .map((column) => `LOWER(${column}) LIKE LOWER(:term)`)
+            .join(' OR ')})`,
+          { term: '%' + term + '%' },
+        );
+      }
 
-      const [pickupRequests, totalRequests] =
-        await this.pickupRequestRepository.findAndCount({
-          where: pickupWhere,
-          relations: [
-            'store',
-            'merchant',
-            'merchant.user',
-            'hub',
-            'completedByRider',
-            'completedByRider.user',
-            'assignedRider',
-            'assignedRider.user',
-          ],
-          order: { picked_up_at: 'DESC' },
-          skip,
-          take: safeLimit,
-        });
-
-      const { totalPickedUpCount } = await this.pickupRequestRepository
-        .createQueryBuilder('pr')
-        .select('SUM(pr.picked_up_count)', 'totalPickedUpCount')
-        .where('pr.completed_by_rider_id = :riderId', { riderId })
-        .andWhere('pr.status = :status', {
-          status: PickupRequestStatus.PICKED_UP,
-        })
-        .andWhere('pr.picked_up_at BETWEEN :start AND :end', {
-          start: summaryStart,
-          end: summaryEnd,
-        })
-        .getRawOne();
-
-      const total = Number(totalPickedUpCount) || 0;
-      const totalPages = Math.ceil(totalRequests / safeLimit);
-
+      const [items, listCount] = await query
+        .orderBy('pickup.picked_up_at', 'DESC')
+        .addOrderBy('pickup.id', 'DESC')
+        .skip(offset)
+        .take(limit)
+        .getManyAndCount();
+      const total = await this.countCollectedParcels(query);
       return {
         metric,
         item_type: 'pickup_request' as const,
-        date_range: {
-          start: summaryStart,
-          end: summaryEnd,
-        },
+        date_range,
         total,
-        list_count: totalRequests,
-        items: pickupRequests,
-        pagination: {
-          total: totalRequests,
-          page: safePage,
-          limit: safeLimit,
-          totalPages,
-          hasNext: safePage < totalPages,
-          hasPrev: safePage > 1,
-        },
+        list_count: listCount,
+        items,
+        pagination: this.breakdownPagination(listCount, page, limit),
       };
     }
 
-    const parcelMetricConfig: Record<
-      Exclude<RiderFinanceSummaryMetric, RiderFinanceSummaryMetric.PICKUP>,
-      {
-        status: ParcelStatus;
-        dateField: 'delivered_at' | 'updated_at';
-      }
-    > = {
-      [RiderFinanceSummaryMetric.DELIVERED]: {
-        status: ParcelStatus.DELIVERED,
-        dateField: 'delivered_at',
-      },
-      [RiderFinanceSummaryMetric.PARTIALLY_DELIVERED]: {
-        status: ParcelStatus.PARTIAL_DELIVERY,
-        dateField: 'delivered_at',
-      },
-      [RiderFinanceSummaryMetric.RETURN]: {
-        status: ParcelStatus.RETURNED,
-        dateField: 'updated_at',
-      },
-      [RiderFinanceSummaryMetric.PAID_RETURN]: {
-        status: ParcelStatus.PAID_RETURN,
-        dateField: 'updated_at',
-      },
-      [RiderFinanceSummaryMetric.EXCHANGED]: {
-        status: ParcelStatus.EXCHANGE,
-        dateField: 'delivered_at',
-      },
-      [RiderFinanceSummaryMetric.RETURN_TO_MERCHANT]: {
-        status: ParcelStatus.RETURN_TO_MERCHANT,
-        dateField: 'updated_at',
-      },
-      [RiderFinanceSummaryMetric.PRICE_CHANGE]: {
-        // Price change is not a status — keep status filter broad and use dateField as 'price_changed_at'
-        status: ParcelStatus.DELIVERED,
-        dateField: 'price_changed_at' as any,
-      },
-    };
-
-    const config = parcelMetricConfig[metric];
-
-    // If metric is PRICE_CHANGE, build a specialized where clause
-    let where: any;
-    if (metric === (RiderFinanceSummaryMetric as any).PRICE_CHANGE) {
-      where = {
-        assigned_rider_id: riderId,
-        is_price_changed: true,
-        price_changed_at: Between(summaryStart, summaryEnd),
-      };
-    } else {
-      where = {
-        assigned_rider_id: riderId,
-        status: config.status,
-        [config.dateField]: Between(summaryStart, summaryEnd),
-        is_price_changed: false, // exclude price-changed parcels from other lists
-      };
-    }
-
-    const [parcels, total] = await this.parcelRepository.findAndCount({
-      where,
-      relations: [
-        'merchant',
-        'merchant.user',
-        'customer',
-        'store',
-        'store.hub',
-        'store.merchant',
-        'store.merchant.user',
+    const query = this.parcelHistoryQuery(riderId, range, metric)
+      .leftJoinAndSelect('parcel.merchant', 'merchant')
+      .leftJoinAndSelect('merchant.user', 'merchantUser')
+      .leftJoinAndSelect('parcel.customer', 'customer')
+      .leftJoinAndSelect('parcel.store', 'store')
+      .leftJoinAndSelect('store.hub', 'storeHub')
+      .leftJoinAndSelect('store.merchant', 'storeMerchant')
+      .leftJoinAndSelect('storeMerchant.user', 'storeMerchantUser')
+      .leftJoinAndSelect(
+        'parcel.assignedRider',
         'assignedRider',
-        'assignedRider.user',
-        'assignedRider.hub',
-        'delivery_coverage_area',
-        'currentHub',
-        'originHub',
-        'destinationHub',
-        'thirdPartyProvider',
-      ],
-      order: {
-        [config.dateField]: 'DESC',
-      } as any,
-      skip,
-      take: safeLimit,
-    });
+        'assignedRider.id = :riderId',
+        { riderId },
+      )
+      .leftJoinAndSelect('assignedRider.user', 'assignedRiderUser')
+      .leftJoinAndSelect('assignedRider.hub', 'assignedRiderHub')
+      .leftJoinAndSelect('parcel.delivery_coverage_area', 'coverage')
+      .leftJoinAndSelect('parcel.currentHub', 'currentHub')
+      .leftJoinAndSelect('parcel.originHub', 'originHub')
+      .leftJoinAndSelect('parcel.destinationHub', 'destinationHub')
+      .leftJoinAndSelect('parcel.thirdPartyProvider', 'provider');
+    if (term) {
+      query.andWhere(
+        `(${[
+          'parcel.parcel_tx_id',
+          'parcel.tracking_number',
+          'parcel.merchant_order_id',
+          'parcel.customer_name',
+          'parcel.customer_phone',
+          'parcel.customer_address',
+          'parcel.delivery_area',
+          'coverage.area',
+          'coverage.city',
+          'coverage.zone',
+        ]
+          .map((column) => `LOWER(${column}) LIKE LOWER(:term)`)
+          .join(' OR ')})`,
+        { term: '%' + term + '%' },
+      );
+    }
 
-    const totalPages = Math.ceil(total / safeLimit);
-
+    const [items, total] = await query
+      .orderBy('history_at', 'DESC')
+      .addOrderBy('parcel.id', 'DESC')
+      .skip(offset)
+      .take(limit)
+      .getManyAndCount();
     return {
       metric,
       item_type: 'parcel' as const,
-      date_range: {
-        start: summaryStart,
-        end: summaryEnd,
-      },
+      date_range,
       total,
       list_count: total,
-      items: parcels,
-      pagination: {
-        total,
-        page: safePage,
-        limit: safeLimit,
-        totalPages,
-        hasNext: safePage < totalPages,
-        hasPrev: safePage > 1,
-      },
+      items,
+      pagination: this.breakdownPagination(total, page, limit),
+    };
+  }
+
+  private breakdownPagination(total: number, page: number, limit: number) {
+    const totalPages = Math.ceil(total / limit);
+    return {
+      total,
+      page,
+      limit,
+      totalPages,
+      hasNext: page < totalPages,
+      hasPrev: page > 1,
     };
   }
 
   private resolveSummaryDateRange(
-    startDate?: Date,
-    endDate?: Date,
+    startDate?: string | Date,
+    endDate?: string | Date,
     riderCreatedAt?: Date,
-  ) {
-    const todayStart = startOfDay(new Date());
-    const todayEnd = endOfDay(new Date());
-    const defaultSummaryStart = riderCreatedAt
-      ? startOfDay(new Date(riderCreatedAt))
-      : startOfDay(new Date('1970-01-01T00:00:00.000Z'));
-    const hasCustomSummaryRange = Boolean(startDate || endDate);
-
-    const summaryStart = startDate
-      ? startOfDay(new Date(startDate))
-      : hasCustomSummaryRange
-        ? todayStart
-        : defaultSummaryStart;
-
-    const summaryEnd = endDate ? endOfDay(new Date(endDate)) : todayEnd;
-
-    return {
-      summaryStart,
-      summaryEnd,
+  ): DateRange {
+    if ((startDate === undefined) !== (endDate === undefined)) {
+      throw new BadRequestException('Provide both startDate and endDate');
+    }
+    const parseDate = (value: string | Date) => {
+      if (value instanceof Date && Number.isFinite(value.getTime()))
+        return value;
+      if (
+        typeof value !== 'string' ||
+        !/^\d{4}-\d{2}-\d{2}(?:$|T)/.test(value)
+      ) {
+        throw new BadRequestException('Invalid date filter');
+      }
+      const calendarDate = value.slice(0, 10);
+      const normalized = new Date(calendarDate + 'T12:00:00.000Z');
+      if (
+        !Number.isFinite(normalized.getTime()) ||
+        normalized.toISOString().slice(0, 10) !== calendarDate ||
+        !Number.isFinite(new Date(value).getTime())
+      ) {
+        throw new BadRequestException('Invalid date filter');
+      }
+      return normalized;
     };
+
+    const summaryStart = getDhakaTodayRange(
+      startDate !== undefined
+        ? parseDate(startDate)
+        : (riderCreatedAt ?? new Date(0)),
+    ).start;
+    const summaryEnd = getDhakaTodayRange(
+      endDate !== undefined ? parseDate(endDate) : new Date(),
+    ).end;
+    if (summaryStart > summaryEnd) {
+      throw new BadRequestException('startDate must be on or before endDate');
+    }
+    return { summaryStart, summaryEnd };
   }
 
   private async calculateCommission(
@@ -530,146 +526,155 @@ export class RiderFinanceService {
     };
   }
 
+  private pickupHistoryQuery(riderId: string, range: DateRange) {
+    return this.pickupRequestRepository
+      .createQueryBuilder('pickup')
+      .where('pickup.completed_by_rider_id = :riderId', { riderId })
+      .andWhere('pickup.status = :pickedUp', {
+        pickedUp: PickupRequestStatus.PICKED_UP,
+      })
+      .andWhere(
+        'pickup.picked_up_at BETWEEN :summaryStart AND :summaryEnd',
+        range,
+      );
+  }
+
+  private async countCollectedParcels(
+    query: SelectQueryBuilder<PickupRequest>,
+  ) {
+    const result = await query
+      .clone()
+      .skip(undefined)
+      .take(undefined)
+      .orderBy()
+      .select('COALESCE(SUM(pickup.picked_up_count), 0)', 'total')
+      .getRawOne<{ total: string | number }>();
+    return Number(result?.total ?? 0);
+  }
+
+  private parcelHistoryQuery(
+    riderId: string,
+    range: DateRange,
+    metric: ParcelMetric,
+  ) {
+    const query = this.parcelRepository.createQueryBuilder('parcel');
+    if (metric === RiderFinanceSummaryMetric.PRICE_CHANGE) {
+      return query
+        .addSelect('parcel.price_changed_at', 'history_at')
+        .where('parcel.assigned_rider_id = :riderId', { riderId })
+        .andWhere('parcel.is_price_changed = true')
+        .andWhere(
+          'parcel.price_changed_at BETWEEN :summaryStart AND :summaryEnd',
+          range,
+        );
+    }
+
+    const status = PARCEL_METRIC_STATUS[metric];
+    const merchantHandover =
+      metric === RiderFinanceSummaryMetric.RETURN_TO_MERCHANT;
+    const eventSource = merchantHandover
+      ? 'RIDER_RETURN_TASK'
+      : 'DELIVERY_VERIFICATION';
+    const legacyDate =
+      merchantHandover ||
+      metric === RiderFinanceSummaryMetric.RETURN ||
+      metric === RiderFinanceSummaryMetric.PAID_RETURN
+        ? 'COALESCE(parcel.completed_at, parcel.delivered_at, parcel.updated_at)'
+        : 'parcel.delivered_at';
+
+    // Attested rider events retain history after a later attempt replaces the
+    // parcel's latest action. Older parcels fall back to their recorded action
+    // or, if absent, the legacy status and assigned rider.
+    const eventScope = (builder: SelectQueryBuilder<ObjectLiteral>) =>
+      builder
+        .from(ParcelTrackingEvent, 'event')
+        .where('event.actor_type = :riderActor', {
+          riderActor: ParcelTrackingActorType.RIDER,
+        })
+        .andWhere('event.source = :eventSource', { eventSource })
+        .andWhere('event.to_status = :eventStatus', { eventStatus: status });
+
+    return query
+      .leftJoin(
+        (builder) =>
+          eventScope(builder)
+            .select('event.parcel_id', 'parcel_id')
+            .addSelect('MAX(event.occurred_at)', 'occurred_at')
+            .andWhere('event.actor_id = :riderId', { riderId })
+            .andWhere(
+              'event.occurred_at BETWEEN :summaryStart AND :summaryEnd',
+              range,
+            )
+            .groupBy('event.parcel_id'),
+        'rider_event',
+        'rider_event.parcel_id = parcel.id',
+      )
+      .addSelect(
+        `COALESCE(rider_event.occurred_at, parcel.rider_action_at, ${legacyDate})`,
+        'history_at',
+      )
+      .where(
+        '(parcel.is_price_changed = false OR parcel.is_price_changed IS NULL)',
+      )
+      .andWhere(
+        merchantHandover
+          ? `(parcel.is_return_parcel = true OR (
+              parcel.rider_action_rider_id IS NULL AND NOT EXISTS (
+                SELECT 1 FROM parcels linked WHERE linked.original_parcel_id = parcel.id
+              )
+            ))`
+          : 'parcel.is_return_parcel = false',
+      )
+      .andWhere(
+        `(rider_event.parcel_id IS NOT NULL OR (
+            parcel.rider_action_rider_id = :riderId
+            AND parcel.rider_action_status = :actionStatus
+            AND parcel.rider_action_at BETWEEN :summaryStart AND :summaryEnd
+          ) OR (
+            parcel.rider_action_rider_id IS NULL
+            AND parcel.assigned_rider_id = :riderId
+            AND parcel.status = :legacyStatus
+            AND ${legacyDate} BETWEEN :summaryStart AND :summaryEnd
+            AND NOT EXISTS ${eventScope(query.subQuery())
+              .select('1')
+              .andWhere('event.parcel_id = parcel.id')
+              .getQuery()}
+          ))`,
+        { actionStatus: status, legacyStatus: status },
+      );
+  }
+
   private async calculateDetailedSummary(
     riderId: string,
     start: Date,
     end: Date,
   ) {
-    // Helper to count parcels by status in range
-    const countByStatus = async (statuses: ParcelStatus[]) => {
-      return this.parcelRepository.count({
-        where: {
-          assigned_rider_id: riderId,
-          status: In(statuses),
-          updated_at: Between(start, end), // specific status changes are best tracked by updated_at or specific timestamp fields if available
-          // For specific statuses like DELIVERED, we have delivered_at. For others, updated_at is a proxy.
-          // Given the schema has specific timestamps for some but not all, updated_at is a generic fallback
-          // but might catch non-status updates.
-          // Ideally we'd use a transaction log, but for now we look at current status + updated_at
-          // OR specifically map timestamps where available.
-        },
-      });
-    };
-
-    // For precise daily reporting on "Delivered/Partially Delivered/Exchange/Paid Return/Return",
-    // normally we use 'delivered_at' or the specific completion timestamp.
-    // Schema has 'delivered_at'. It doesn't seem to have 'returned_at' etc explicitly,
-    // but 'updated_at' with status check works for a daily summary snapshot.
-
-    // Better approach for strict "Events happened today":
-    // Delivered -> delivered_at
-    // Picked Up -> picked_up_at
-    // Others -> updated_at (approximate)
-
-    // 1. Total Parcel (Assigned to rider and active/completed in this period)
-    // This is vague. "Total Parcel" usually means "Tasks for today".
-    // Let's assume: Parcels completed today + Parcels currently active/assigned today.
-    // OR simply Sum of all breakdown counts below.
-
-    // Breakdown counts:
-    const delivered = await this.parcelRepository.count({
-      where: {
-        assigned_rider_id: riderId,
-        status: ParcelStatus.DELIVERED,
-        delivered_at: Between(start, end),
-        is_price_changed: false, // Exclude parcels whose price was changed
-      },
-    });
-
-    const partiallyDelivered = await this.parcelRepository.count({
-      where: {
-        assigned_rider_id: riderId,
-        status: ParcelStatus.PARTIAL_DELIVERY,
-        delivered_at: Between(start, end),
-        is_price_changed: false,
-      },
-    });
-
-    // Exchange also typically has a delivered_at or similar completion time
-    const exchanged = await this.parcelRepository.count({
-      where: {
-        assigned_rider_id: riderId,
-        status: ParcelStatus.EXCHANGE,
-        delivered_at: Between(start, end),
-        is_price_changed: false,
-      },
-    });
-
-    // Paid Return - likely handled same as delivery flow in terms of timing
-    const paidReturn = await this.parcelRepository.count({
-      where: {
-        assigned_rider_id: riderId,
-        status: ParcelStatus.PAID_RETURN,
-        updated_at: Between(start, end),
-        is_price_changed: false,
-      },
-    });
-
-    // Return - Returned to Hub? Or just Returned from customer?
-    // Status: RETURNED (from customer), RETURNED_TO_HUB (final)
-    // User asked for "Return". Let's count 'RETURNED' (attempted delivery, failed, returning).
-    const returned = await this.parcelRepository.count({
-      where: {
-        assigned_rider_id: riderId,
-        status: ParcelStatus.RETURNED,
-        updated_at: Between(start, end),
-        is_price_changed: false,
-      },
-    });
-
-    const returnToMerchant = await this.parcelRepository.count({
-      where: {
-        assigned_rider_id: riderId,
-        status: ParcelStatus.RETURN_TO_MERCHANT,
-        updated_at: Between(start, end),
-        is_price_changed: false,
-      },
-    });
-
-    // Price Change - Parcels that had their product price updated
-    // Count parcels where `is_price_changed = true` and price_changed_at within range
-    const { priceChangeCount } = await this.parcelRepository
-      .createQueryBuilder('parcel')
-      .select('COUNT(parcel.id)', 'priceChangeCount')
-      .where('parcel.assigned_rider_id = :riderId', { riderId })
-      .andWhere('parcel.is_price_changed = true')
-      .andWhere('parcel.price_changed_at BETWEEN :start AND :end', {
-        start,
-        end,
-      })
-      .getRawOne();
-
-    const priceChange = Number(priceChangeCount) || 0;
-
-    // Pickup (From Pickup Requests)
-    const pickupResult = await this.pickupRequestRepository
-      .createQueryBuilder('pr')
-      .select('SUM(pr.picked_up_count)', 'pickupCount')
-      .where('pr.completed_by_rider_id = :riderId', { riderId })
-      .andWhere('pr.picked_up_at BETWEEN :start AND :end', { start, end })
-      .getRawOne();
-
-    const pickups = Number(pickupResult?.pickupCount) || 0;
-
-    const totalParcel =
-      delivered +
-      partiallyDelivered +
-      exchanged +
-      paidReturn +
-      returned +
-      returnToMerchant +
-      pickups;
-
-    return {
-      total_parcel: totalParcel, // Sum of work done
-      delivered,
-      partially_delivered: partiallyDelivered,
-      return: returned,
-      paid_return: paidReturn,
-      pickup: pickups,
-      exchanged,
-      return_to_merchant: returnToMerchant,
-      price_change: priceChange,
-    };
+    const range = { summaryStart: start, summaryEnd: end };
+    const metrics = Object.values(RiderFinanceSummaryMetric).filter(
+      (metric): metric is ParcelMetric =>
+        metric !== RiderFinanceSummaryMetric.PICKUP,
+    );
+    const [parcelCounts, pickup] = await Promise.all([
+      Promise.all(
+        metrics.map(
+          async (metric) =>
+            [
+              metric,
+              await this.parcelHistoryQuery(riderId, range, metric).getCount(),
+            ] as const,
+        ),
+      ),
+      this.countCollectedParcels(this.pickupHistoryQuery(riderId, range)),
+    ]);
+    const counts = Object.fromEntries(parcelCounts) as Record<
+      ParcelMetric,
+      number
+    >;
+    const total = parcelCounts.reduce(
+      (sum, [metric, count]) =>
+        metric === RiderFinanceSummaryMetric.PRICE_CHANGE ? sum : sum + count,
+      pickup,
+    );
+    return { total_parcel: total, ...counts, pickup };
   }
 }

@@ -7,15 +7,29 @@ import {
   CreateDateColumn,
   UpdateDateColumn,
   OneToOne,
+  Check,
+  Unique,
 } from 'typeorm';
 import { User } from '../../users/entities/user.entity';
 import { MerchantStatus } from '../../common/enums/merchant-status.enum';
 import { MerchantProfile } from './merchant-profile.entity';
 
 @Entity('merchants')
+@Unique('UQ_merchants_merchant_user_id', ['merchant_user_id'])
+@Check(
+  'CHK_merchants_merchant_user_id',
+  '"merchant_user_id" BETWEEN 100000 AND 999999',
+)
 export class Merchant {
   @PrimaryGeneratedColumn('uuid')
   id: string;
+
+  @Column({
+    type: 'integer',
+    default: () => "nextval('merchant_user_id_seq'::regclass)",
+    update: false,
+  })
+  merchant_user_id: number;
 
   @Column({ type: 'uuid' })
   user_id: string;
@@ -52,7 +66,7 @@ export class Merchant {
    * If true, all advance payment actions (create/update/pay/approve) are disabled for this merchant.
    * Normal finance flow continues.
    */
-  @Column({ type: 'boolean', default: false })
+  @Column({ type: 'boolean', default: true })
   is_advance_payment_disabled: boolean;
 
   @Column({ type: 'timestamp', nullable: true })

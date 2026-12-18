@@ -84,7 +84,8 @@ Errors:
 - Method: GET
 - Path: `/advance-payments/admin/invoice/list`
 - Role: `ADMIN`
-- Query params (`GetAdvancePaymentsQueryDto` + pagination): `page`, `limit`, `status`, `merchant_id`, `start_date`, `end_date`, `sortBy`, `order`
+- Query params (`GetAdvancePaymentsQueryDto` + pagination): `page`, `limit`, `status`, `merchant_id`, `start_date`, `end_date`, `sortBy`, `order`, `search`
+- Search matches part of an invoice number, merchant name, merchant phone, or store name before pagination. Matching more than one store for a merchant still returns each invoice once.
 
 Response (200 OK):
 ```json

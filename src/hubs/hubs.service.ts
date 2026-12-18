@@ -33,8 +33,13 @@ import { SettlementStatus } from '../common/enums/settlement-status.enum';
 import { TransferRecordStatus } from '../common/enums/transfer-record-status.enum';
 import { HubStatus } from '../common/enums/hub-status.enum';
 import { Rider } from '../riders/entities/rider.entity';
-import { DeliveryVerification } from '../delivery-verifications/entities/delivery-verification.entity';
 import { Store } from '../stores/entities/store.entity';
+import {
+  expectedRiderCash,
+  riderCashAction,
+  riderCashConfirmationCondition,
+  riderCashStatuses,
+} from '../parcels/rider-cash-confirmation';
 import {
   CodStatus,
   HubConfirmationStatus,
@@ -88,8 +93,6 @@ export class HubsService {
     private financeRepository: Repository<HubManagerFinance>,
     @InjectRepository(Rider)
     private readonly riderRepository: Repository<Rider>,
-    @InjectRepository(DeliveryVerification)
-    private readonly deliveryVerificationRepository: Repository<DeliveryVerification>,
     @InjectRepository(Store)
     private readonly storeRepository: Repository<Store>,
     @InjectRepository(Parcel)
@@ -942,61 +945,40 @@ export class HubsService {
         throw new NotFoundException('Rider not found in your hub');
       }
 
-      // Get last settlement date
       const lastSettlement = await this.riderSettlementRepository.findOne({
         where: { rider_id: riderId, hub_id: hubId },
-        order: { settled_at: 'DESC' },
+        order: { settled_at: 'DESC', created_at: 'DESC' },
       });
-
       const periodStart = lastSettlement?.settled_at || rider.created_at;
-
-      // Get delivery verifications since last settlement
-      const deliveryVerifications = await this.deliveryVerificationRepository
-        .createQueryBuilder('dv')
-        .leftJoinAndSelect('dv.parcel', 'parcel')
-        .where('dv.rider_id = :riderId', { riderId })
-        .andWhere('dv.verification_status = :status', { status: 'COMPLETED' })
-        .andWhere('dv.delivery_completed_at >= :since', { since: periodStart })
-        .orderBy('dv.delivery_completed_at', 'DESC')
+      const pendingQuery = this.parcelRepository
+        .createQueryBuilder('parcel')
+        .where('parcel.assigned_rider_id = :riderId', { riderId })
+        .andWhere('parcel.current_hub_id = :hubId', { hubId });
+      const pending = await pendingQuery
+        .andWhere(riderCashConfirmationCondition(pendingQuery))
+        .orderBy('parcel.delivered_at', 'DESC')
         .getMany();
-
-      // Calculate totals
-      const totalCollectedAmount = deliveryVerifications.reduce(
-        (sum, dv) => sum + Number(dv.collected_amount || 0),
-        0,
-      );
-
-      // Count by status
-      const breakdown = {
-        delivered: 0,
-        partial_delivery: 0,
-        exchange: 0,
-        paid_return: 0,
-        returned: 0,
-      };
-
-      const parcels = deliveryVerifications.map((dv) => {
-        const status = dv.selected_status?.toLowerCase() || 'delivered';
-        if (status === 'delivered') breakdown.delivered++;
-        else if (status === 'partial_delivery') breakdown.partial_delivery++;
-        else if (status === 'exchange') breakdown.exchange++;
-        else if (status === 'paid_return') breakdown.paid_return++;
-        else if (status === 'returned') breakdown.returned++;
-
+      const breakdown = this.countRiderActions(pending);
+      const parcels = pending.map((parcel) => {
+        const collected = expectedRiderCash(parcel);
+        const expected = Number(parcel.cod_amount ?? 0);
         return {
-          parcel_id: dv.parcel_id,
-          parcel_tx_id: dv.parcel?.parcel_tx_id || null,
-          tracking_number: dv.parcel?.tracking_number || 'N/A',
-          status: dv.selected_status,
-          collected_amount: Number(dv.collected_amount || 0),
-          expected_cod_amount: Number(dv.expected_cod_amount || 0),
-          amount_difference: Number(dv.amount_difference || 0),
-          delivery_completed_at: dv.delivery_completed_at,
+          parcel_id: parcel.id,
+          parcel_tx_id: parcel.parcel_tx_id || null,
+          tracking_number: parcel.tracking_number || 'N/A',
+          status: riderCashAction(parcel),
+          collected_amount: collected,
+          expected_cod_amount: expected,
+          amount_difference: Number((collected - expected).toFixed(2)),
+          delivery_completed_at: parcel.rider_action_at || parcel.delivered_at,
         };
       });
-
-      const completedDeliveries = deliveryVerifications.length;
-      const previousDueAmount = lastSettlement?.new_due_amount || 0;
+      const totalCollectedAmount = pending.reduce(
+        (sum, parcel) => sum + Math.round(expectedRiderCash(parcel) * 100),
+        0,
+      ) / 100;
+      const completedDeliveries = pending.length;
+      const previousDueAmount = Number(lastSettlement?.new_due_amount ?? 0);
 
       this.logger.log(
         `Settlement details for rider ${riderId}: ` +
@@ -1086,82 +1068,28 @@ export class HubsService {
     }
   }
 
-  /**
-   * Record settlement transaction
-   */
-  async recordSettlement(
-    riderId: string,
-    hubId: string,
-    hubManagerId: string,
-    cashReceived: number,
-  ): Promise<RiderSettlement> {
-    try {
-      // Get settlement details
-      const details = await this.getRiderSettlementDetails(riderId, hubId);
+  async getRiderCashDue(riderId: string, hubId: string) {
+    const lastSettlement = await this.riderSettlementRepository.findOne({
+      where: { rider_id: riderId, hub_id: hubId },
+      order: { settled_at: 'DESC', created_at: 'DESC' },
+    });
+    return Number(lastSettlement?.new_due_amount ?? 0);
+  }
 
-      // Calculate amounts
-      const totalDueToHub =
-        details.total_collected_amount + details.previous_due_amount;
-      const discrepancyAmount = cashReceived - totalDueToHub;
-      const newDueAmount = totalDueToHub - cashReceived;
-
-      // Determine settlement status
-      let settlementStatus: SettlementStatus;
-      if (newDueAmount <= 0) {
-        settlementStatus = SettlementStatus.COMPLETED;
-      } else if (cashReceived > 0) {
-        settlementStatus = SettlementStatus.PARTIAL;
-      } else {
-        settlementStatus = SettlementStatus.PENDING;
-      }
-
-      // Create settlement record
-      const settlement = this.riderSettlementRepository.create({
-        rider_id: riderId,
-        hub_id: hubId,
-        hub_manager_id: hubManagerId,
-        total_collected_amount: details.total_collected_amount,
-        cash_received: cashReceived,
-        discrepancy_amount: discrepancyAmount,
-        previous_due_amount: details.previous_due_amount,
-        new_due_amount: newDueAmount > 0 ? newDueAmount : 0,
-        completed_deliveries: details.completed_deliveries,
-        delivered_count: details.breakdown.delivered,
-        partial_delivery_count: details.breakdown.partial_delivery,
-        exchange_count: details.breakdown.exchange,
-        paid_return_count: details.breakdown.paid_return,
-        returned_count: details.breakdown.returned,
-        settlement_status: settlementStatus,
-        period_start: details.period_start,
-        period_end: details.period_end,
-        settled_at: new Date(),
-      });
-
-      const savedSettlement =
-        await this.riderSettlementRepository.save(settlement);
-
-      this.logger.log(
-        `Settlement recorded for rider ${riderId}: ` +
-          `ID: ${savedSettlement.id}, ` +
-          `Collected: ${details.total_collected_amount}, ` +
-          `Cash: ${cashReceived}, ` +
-          `Status: ${settlementStatus}`,
-      );
-
-      return savedSettlement;
-    } catch (error) {
-      if (error instanceof NotFoundException) {
-        throw error;
-      }
-
-      this.logger.error(
-        `Failed to record settlement for rider ${riderId}: ${error.message}`,
-        error.stack,
-      );
-      throw new InternalServerErrorException(
-        'Failed to record settlement. Please try again later.',
-      );
+  private countRiderActions(parcels: Parcel[]) {
+    const counts = {
+      delivered: 0,
+      partial_delivery: 0,
+      exchange: 0,
+      paid_return: 0,
+      returned: 0,
+      delivery_rescheduled: 0,
+    };
+    for (const parcel of parcels) {
+      const key = riderCashAction(parcel).toLowerCase();
+      if (Object.hasOwn(counts, key)) counts[key as keyof typeof counts]++;
     }
+    return counts;
   }
 
   /**
@@ -2070,265 +1998,183 @@ export class HubsService {
     }
   }
 
-  // 1. COLLECT CASH FROM RIDER (Balance: +)
+  // Confirm selected outcomes and record the corresponding cash receipt.
   async collectCashFromRider(
     hubManagerId: string,
     riderId: string,
     dto: CollectCodDto,
   ) {
-    const queryRunner = this.dataSource.createQueryRunner();
-    await queryRunner.connect();
-    await queryRunner.startTransaction();
-
-    try {
-      // Get Hub Manager Info - Auto-create finance record if it doesn't exist
-      const hubManager = await queryRunner.manager.findOne(HubManager, {
+    return this.dataSource.transaction(async (manager) => {
+      const hubManager = await manager.findOne(HubManager, {
         where: { id: hubManagerId },
+        lock: { mode: 'pessimistic_write' },
       });
-      if (!hubManager) {
-        throw new NotFoundException('Hub Manager not found');
+      if (!hubManager) throw new NotFoundException('Hub Manager not found');
+
+      const hubId = hubManager.hub_id;
+      const rider = await manager.findOne(Rider, {
+        where: { id: riderId, hub_id: hubId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!rider) throw new NotFoundException('Rider not found in your hub');
+
+      const parcelQuery = manager
+        .createQueryBuilder(Parcel, 'parcel')
+        .setLock('pessimistic_write')
+        .where('parcel.assigned_rider_id = :riderId', { riderId })
+        .andWhere('parcel.current_hub_id = :hubId', { hubId })
+        .andWhere('parcel.id IN (:...parcelIds)', { parcelIds: dto.parcel_ids })
+        .orderBy('parcel.id', 'ASC');
+      const parcels = await parcelQuery
+        .andWhere(riderCashConfirmationCondition(parcelQuery))
+        .getMany();
+
+      if (parcels.length !== dto.parcel_ids.length || !parcels.length) {
+        throw new BadRequestException(
+          'Some selected parcels are no longer pending confirmation for this rider. Refresh the list and select again.',
+        );
       }
 
-      let managerFinance = await queryRunner.manager.findOne(
-        HubManagerFinance,
-        {
-          where: { hub_manager_id: hubManagerId },
-        },
-      );
+      const parcelsById = new Map(parcels.map((parcel) => [parcel.id, parcel]));
+      for (const correction of dto.corrections ?? []) {
+        const parcel = parcelsById.get(correction.parcel_id);
+        if (!parcel) throw new BadRequestException('Correction parcel is not in parcel_ids');
+        const action = riderCashAction(parcel);
+        const codStatus = parcel.cod_status === CodStatus.REFUNDED
+          ? CodStatus.REFUNDED
+          : riderCashStatuses.includes(action) ? CodStatus.COLLECTED : CodStatus.NOT_APPLICABLE;
+        if (correction.action_status !== action ||
+          (correction.cod_status !== undefined && correction.cod_status !== codStatus)) {
+          throw new BadRequestException('Cash confirmation cannot change the approved outcome or record a refund');
+        }
+      }
 
-      // Auto-create finance record if missing
+      const lastSettlement = await manager.findOne(RiderSettlement, {
+        where: { rider_id: riderId, hub_id: hubId },
+        order: { settled_at: 'DESC', created_at: 'DESC' },
+      });
+      const expectedCents = parcels.reduce(
+        (sum, parcel) => sum + Math.round(expectedRiderCash(parcel) * 100),
+        0,
+      );
+      const previousDueCents = Math.round(Number(lastSettlement?.new_due_amount ?? 0) * 100);
+      const countedCents = Math.round(dto.counted_amount * 100);
+      const newDueCents = expectedCents + previousDueCents - countedCents;
+      if (newDueCents < 0) {
+        throw new BadRequestException('Counted cash exceeds the selected parcel amount plus previous rider due');
+      }
+      if (expectedCents > 9999999999 || newDueCents > 9999999999) {
+        throw new BadRequestException('The settlement amount exceeds the supported limit');
+      }
+
+      let managerFinance = await manager.findOne(HubManagerFinance, {
+        where: { hub_manager_id: hubManagerId },
+        lock: { mode: 'pessimistic_write' },
+      });
       if (!managerFinance) {
-        this.logger.warn(
-          `[AUTO-CREATE] Finance record missing for Hub Manager ${hubManagerId}. Creating now...`,
-        );
-        managerFinance = queryRunner.manager.create(HubManagerFinance, {
+        managerFinance = manager.create(HubManagerFinance, {
           hub_manager_id: hubManagerId,
-          hub_id: hubManager.hub_id,
+          hub_id: hubId,
           current_balance: 0,
           total_collected_from_riders: 0,
           total_transferred_to_admin: 0,
         });
-        managerFinance = await queryRunner.manager.save(
-          HubManagerFinance,
-          managerFinance,
-        );
-        this.logger.log(
-          `[AUTO-CREATE] Finance record created successfully for Hub Manager ${hubManagerId}`,
-        );
       }
 
-      // Get the selected rider actions that are waiting for hub confirmation.
-      // Legacy successful outcomes without the new confirmation flag remain
-      // confirmable so existing production rows are not stranded.
-      const successfulStatuses = [
-        ParcelStatus.DELIVERED,
-        ParcelStatus.PARTIAL_DELIVERY,
-        ParcelStatus.EXCHANGE,
-        ParcelStatus.PAID_RETURN,
-      ];
-
-      const zeroAmountStatuses = [
-        ParcelStatus.RETURNED,
-        ParcelStatus.DELIVERY_RESCHEDULED,
-        ParcelStatus.RETURN_TO_MERCHANT,
-        ParcelStatus.CANCELLED,
-      ];
-      const confirmableStatuses = [
-        ...successfulStatuses,
-        ...zeroAmountStatuses,
-      ];
-
-      const parcelQuery = queryRunner.manager
-        .createQueryBuilder(Parcel, 'parcel')
-        .setLock('pessimistic_write')
-        .where('parcel.assigned_rider_id = :riderId', { riderId })
-        .andWhere('parcel.current_hub_id = :hubId', {
-          hubId: managerFinance.hub_id,
-        })
-        .andWhere('parcel.cod_cleared_at IS NULL')
-        .andWhere(
-          '(parcel.hub_confirmation_status = :pending OR (parcel.hub_confirmation_status IS NULL AND parcel.status IN (:...legacyStatuses)))',
-          {
-            pending: HubConfirmationStatus.PENDING,
-            legacyStatuses: successfulStatuses,
-          },
-        );
-
-      parcelQuery.andWhere('parcel.id IN (:...parcelIds)', {
-        parcelIds: dto.parcel_ids,
-      });
-
-      const parcels = await parcelQuery.getMany();
-
-      if (parcels.length === 0) {
-        throw new BadRequestException(
-          'No selected rider actions are waiting for hub confirmation',
-        );
-      }
-
-      if (parcels.length !== dto.parcel_ids.length) {
-        const foundIds = new Set(parcels.map((parcel) => parcel.id));
-        const unavailableIds = dto.parcel_ids.filter((id) => !foundIds.has(id));
-        throw new BadRequestException(
-          `Some parcels are not pending confirmation for this rider: ${unavailableIds.join(', ')}`,
-        );
-      }
-
-      const corrections = new Map(
-        (dto.corrections ?? []).map((correction) => [
-          correction.parcel_id,
-          correction,
-        ]),
-      );
-      for (const correctionId of corrections.keys()) {
-        if (!parcels.some((parcel) => parcel.id === correctionId)) {
-          throw new BadRequestException(
-            `Correction parcel ${correctionId} is not in parcel_ids`,
-          );
-        }
-      }
-
-      // 3. Calculate "Total Collectable Amount" (Expected from Rider)
-      let totalExpectedAmount = 0;
-      const settledParcelIds: string[] = [];
-
-      // Counters for settlement record
-      let deliveredCount = 0;
-      let partialCount = 0;
-      let exchangeCount = 0;
-      let paidReturnCount = 0;
-      let returnedCount = 0;
-      let rescheduledCount = 0;
-      const results: Array<{
-        parcel_id: string;
-        previous_action: ParcelStatus;
-        confirmed_action: ParcelStatus;
-        status: ParcelStatus;
-        cod_status: CodStatus;
-        reschedule_count: number;
-        automatically_reassigned: boolean;
-      }> = [];
-      const confirmedAt = new Date();
-
-      for (const parcel of parcels) {
-        const previousAction = parcel.rider_action_status || parcel.status;
-        const correction = corrections.get(parcel.id);
-        const confirmedAction = correction?.action_status || previousAction;
-
-        if (
-          !confirmableStatuses.includes(confirmedAction) &&
-          confirmedAction !== ParcelStatus.ASSIGNED_TO_RIDER
-        ) {
-          throw new BadRequestException(
-            `Status ${confirmedAction} cannot be confirmed for parcel ${parcel.id}`,
-          );
-        }
-
-        if (successfulStatuses.includes(confirmedAction)) {
-          if (correction?.cod_status !== CodStatus.REFUNDED) {
-            totalExpectedAmount += Number(parcel.cod_collected_amount || 0);
+      const actionCounts = this.countRiderActions(parcels);
+      const confirmedAt = new Date(Math.max(Date.now(), (lastSettlement?.settled_at.getTime() ?? 0) + 1));
+      const results = parcels.map((parcel) => {
+        const action = riderCashAction(parcel);
+        if (riderCashStatuses.includes(action)) {
+          if (parcel.cod_status !== CodStatus.REFUNDED) {
+            parcel.payment_status = PaymentStatus.COD_COLLECTED;
+            parcel.cod_status = CodStatus.COLLECTED;
           }
-          parcel.payment_status = PaymentStatus.COD_COLLECTED;
-          parcel.cod_status = correction?.cod_status || CodStatus.COLLECTED;
         } else {
           parcel.cod_collected_amount = 0;
           parcel.payment_status = PaymentStatus.UNPAID;
-          parcel.cod_status =
-            correction?.cod_status || CodStatus.NOT_APPLICABLE;
+          parcel.cod_status = CodStatus.NOT_APPLICABLE;
         }
 
-        settledParcelIds.push(parcel.id);
-
-        // Update Counts
-        if (confirmedAction === ParcelStatus.DELIVERED) deliveredCount++;
-        else if (confirmedAction === ParcelStatus.PARTIAL_DELIVERY)
-          partialCount++;
-        else if (confirmedAction === ParcelStatus.EXCHANGE) exchangeCount++;
-        else if (confirmedAction === ParcelStatus.PAID_RETURN)
-          paidReturnCount++;
-        else if (confirmedAction === ParcelStatus.RETURNED) returnedCount++;
-
-        parcel.rider_action_status =
-          confirmedAction === ParcelStatus.ASSIGNED_TO_RIDER
-            ? null
-            : confirmedAction;
+        parcel.rider_action_status = action;
+        parcel.status = action;
         parcel.hub_confirmation_status = HubConfirmationStatus.CONFIRMED;
         parcel.hub_confirmed_at = confirmedAt;
         parcel.completed_at = confirmedAt;
         parcel.cod_cleared_at = confirmedAt;
 
-        let automaticallyReassigned = false;
-        if (confirmedAction === ParcelStatus.DELIVERY_RESCHEDULED) {
+        if (action === ParcelStatus.DELIVERY_RESCHEDULED) {
           parcel.reschedule_count = Number(parcel.reschedule_count || 0) + 1;
-          parcel.status = ParcelStatus.ASSIGNED_TO_RIDER;
-          parcel.assigned_at = confirmedAt;
+          parcel.assigned_rider_id = null;
+          parcel.assigned_at = null;
           parcel.rider_accepted_at = null;
           parcel.out_for_delivery_at = null;
-          automaticallyReassigned = true;
-          rescheduledCount++;
-        } else if (confirmedAction === ParcelStatus.ASSIGNED_TO_RIDER) {
-          parcel.status = ParcelStatus.ASSIGNED_TO_RIDER;
-          parcel.assigned_at = confirmedAt;
-          parcel.rider_accepted_at = null;
-          parcel.out_for_delivery_at = null;
-          parcel.cod_cleared_at = null;
-          parcel.completed_at = null;
-          parcel.cod_status = CodStatus.PENDING;
-        } else {
-          parcel.status = confirmedAction;
         }
 
-        await queryRunner.manager.save(Parcel, parcel);
-        results.push({
+        return {
           parcel_id: parcel.id,
-          previous_action: previousAction,
-          confirmed_action: confirmedAction,
+          previous_action: action,
+          confirmed_action: action,
           status: parcel.status,
           cod_status: parcel.cod_status,
           reschedule_count: parcel.reschedule_count,
-          automatically_reassigned: automaticallyReassigned,
-        });
-      }
+          automatically_reassigned: false,
+        };
+      });
+      await manager.save(Parcel, parcels);
 
-      // Financial Calculations - Only add counted amount to balance.
-      const countedAmount = dto.counted_amount;
-
-      // 6. Update Hub Finance (Add Counted Cash to Available Balance)
+      const countedAmount = countedCents / 100;
       managerFinance.current_balance =
-        Number(managerFinance.current_balance) + countedAmount;
+        (Math.round(Number(managerFinance.current_balance) * 100) + countedCents) / 100;
       managerFinance.total_collected_from_riders =
-        Number(managerFinance.total_collected_from_riders) + countedAmount;
+        (Math.round(Number(managerFinance.total_collected_from_riders) * 100) + countedCents) / 100;
       managerFinance.last_collection_at = confirmedAt;
+      await manager.save(HubManagerFinance, managerFinance);
 
-      await queryRunner.manager.save(managerFinance);
-
-      await queryRunner.commitTransaction();
+      const settlement = await manager.save(
+        RiderSettlement,
+        manager.create(RiderSettlement, {
+          rider_id: riderId,
+          hub_id: hubId,
+          hub_manager_id: hubManagerId,
+          total_collected_amount: expectedCents / 100,
+          cash_received: countedAmount,
+          discrepancy_amount: newDueCents ? -newDueCents / 100 : 0,
+          previous_due_amount: previousDueCents / 100,
+          new_due_amount: newDueCents / 100,
+          completed_deliveries: parcels.length,
+          delivered_count: actionCounts.delivered,
+          partial_delivery_count: actionCounts.partial_delivery,
+          exchange_count: actionCounts.exchange,
+          paid_return_count: actionCounts.paid_return,
+          returned_count: actionCounts.returned,
+          settlement_status: newDueCents === 0
+            ? SettlementStatus.COMPLETED
+            : countedCents > 0 ? SettlementStatus.PARTIAL : SettlementStatus.PENDING,
+          period_start: lastSettlement?.settled_at ?? rider.created_at,
+          period_end: confirmedAt,
+          settled_at: confirmedAt,
+        }),
+      );
 
       return {
         rider_id: riderId,
-        parcel_count: settledParcelIds.length,
-        parcel_ids: settledParcelIds,
-        total_expected_amount: totalExpectedAmount,
+        parcel_count: parcels.length,
+        parcel_ids: parcels.map((parcel) => parcel.id),
+        total_expected_amount: expectedCents / 100,
         counted_amount: countedAmount,
         hub_confirmed_at: confirmedAt,
-        action_counts: {
-          delivered: deliveredCount,
-          partial_delivery: partialCount,
-          exchange: exchangeCount,
-          paid_return: paidReturnCount,
-          returned: returnedCount,
-          delivery_rescheduled: rescheduledCount,
-        },
+        action_counts: actionCounts,
         results,
         current_balance: Number(managerFinance.current_balance),
+        settlement_id: settlement.id,
+        discrepancy_amount: settlement.discrepancy_amount,
+        previous_due_amount: settlement.previous_due_amount,
+        new_due_amount: settlement.new_due_amount,
+        settlement_status: settlement.settlement_status,
         message: 'Selected rider actions confirmed successfully',
       };
-    } catch (err) {
-      await queryRunner.rollbackTransaction();
-      throw err;
-    } finally {
-      await queryRunner.release();
-    }
+    });
   }
 
   // 1B. COLLECT CASH FROM CARRYBEE (Third-Party Provider)
@@ -2345,6 +2191,7 @@ export class HubsService {
       // Get Hub Manager Info - Auto-create finance record if it doesn't exist
       const hubManager = await queryRunner.manager.findOne(HubManager, {
         where: { id: hubManagerId },
+        lock: { mode: 'pessimistic_write' },
       });
       if (!hubManager) {
         throw new NotFoundException('Hub Manager not found');
@@ -2354,6 +2201,7 @@ export class HubsService {
         HubManagerFinance,
         {
           where: { hub_manager_id: hubManagerId },
+          lock: { mode: 'pessimistic_write' },
         },
       );
 
@@ -2470,6 +2318,7 @@ export class HubsService {
       // Get Hub Manager Info - Auto-create finance record if it doesn't exist
       const hubManager = await queryRunner.manager.findOne(HubManager, {
         where: { id: hubManagerId },
+        lock: { mode: 'pessimistic_write' },
       });
       if (!hubManager) {
         throw new NotFoundException('Hub Manager not found');
@@ -2479,6 +2328,7 @@ export class HubsService {
         HubManagerFinance,
         {
           where: { hub_manager_id: hubManagerId },
+          lock: { mode: 'pessimistic_write' },
         },
       );
 
@@ -2544,6 +2394,7 @@ export class HubsService {
       // Get Hub Manager Info - Auto-create finance record if it doesn't exist
       const hubManager = await queryRunner.manager.findOne(HubManager, {
         where: { id: hubManagerId },
+        lock: { mode: 'pessimistic_write' },
       });
       if (!hubManager) {
         throw new NotFoundException('Hub Manager not found');
@@ -2553,6 +2404,7 @@ export class HubsService {
         HubManagerFinance,
         {
           where: { hub_manager_id: hubManagerId },
+          lock: { mode: 'pessimistic_write' },
         },
       );
 

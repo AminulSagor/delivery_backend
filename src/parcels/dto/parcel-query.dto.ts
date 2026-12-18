@@ -17,6 +17,10 @@ import {
 import { PaginationDto } from '../../common/dto/pagination.dto';
 import { ParcelStatus, PaymentStatus } from '../entities/parcel.entity';
 import { DeliveryType } from '../../common/enums/delivery-type.enum';
+import {
+  MERCHANT_ACTIVE_PARCEL_STATUSES,
+  MerchantActiveParcelStatus,
+} from '../merchant-active-parcel-statuses';
 
 export type ParcelStatusQuery = ParcelStatus | 'ACTIVE';
 
@@ -32,6 +36,10 @@ export class ParcelQueryDto extends PaginationDto {
     message: 'Invalid parcel status. Use a valid status or ACTIVE',
   })
   status?: ParcelStatusQuery;
+
+  @IsOptional()
+  @IsIn(MERCHANT_ACTIVE_PARCEL_STATUSES)
+  activeStatus?: MerchantActiveParcelStatus;
 
   @IsOptional()
   @Type(() => Number)

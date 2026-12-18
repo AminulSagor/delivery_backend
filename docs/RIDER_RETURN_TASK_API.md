@@ -1,5 +1,13 @@
 # Rider Return Task API
 
+## Complete one linked return
+
+`PATCH /riders/returns/:id/complete` takes the linked return parcel UUID and uses the authenticated Rider. The request has no body.
+
+The parcel must be assigned to that Rider and linked to an original. A successful request sets the selected parcel to `RETURN_TO_MERCHANT`, records the handover time and returns `data.parcels` with the completed parcel. A repeated request or a request by another Rider cannot complete it again. The completed return enters Merchant Invoice eligibility as a separate row with its own parcel ID and the same MID.
+
+`GET /riders/returns?tab=pending` includes outstanding assignments across days. The Merchant-grouped endpoints below remain available to existing callers.
+
 ## API Name
 
 Get Rider Return List

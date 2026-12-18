@@ -84,6 +84,13 @@ export class UsersService {
     });
   }
 
+  async clearOtp(userId: string): Promise<void> {
+    await this.usersRepository.update(userId, {
+      reset_otp: null,
+      reset_otp_expires: null,
+    });
+  }
+
   async updatePasswordAndClearOtp(userId: string, hash: string): Promise<void> {
     await this.usersRepository.update(userId, {
       password_hash: hash,

@@ -128,6 +128,18 @@ export class ParcelsController {
     );
   }
 
+  @Post('preview-entry-charges')
+  @HttpCode(HttpStatus.OK)
+  @Roles(UserRole.MERCHANT, UserRole.HUB_MANAGER, UserRole.ADMIN)
+  previewEntryCharges(
+    @Body() dto: CalculateTotalPricingDto,
+    @CurrentUser('role') role: UserRole,
+    @CurrentUser('merchantId') merchantId: string,
+    @CurrentUser('hubId') hubId: string,
+  ) {
+    return this.parcelsService.previewEntryCharges(dto, { role, merchantId, hubId });
+  }
+
   @Post()
   @HttpCode(HttpStatus.CREATED)
   @Roles(UserRole.MERCHANT)
@@ -166,6 +178,7 @@ export class ParcelsController {
   async findAll(@CurrentUser() user: any, @Query() query: ParcelQueryDto) {
     const {
       status,
+      activeStatus,
       storeId,
       merchantId,
       page,
@@ -211,6 +224,7 @@ export class ParcelsController {
         minAmount,
         maxAmount,
         deliveryType,
+        activeStatus,
       );
       return {
         parcels: result.items.map(toParcelListItem),
@@ -294,6 +308,14 @@ export class ParcelsController {
       parcel: toParcelDetail(parcel),
       message: 'Parcel retrieved successfully',
     };
+  }
+
+  @Public()
+  @Get('tracking/:trackingNumber/timeline')
+  @HttpCode(HttpStatus.OK)
+  async findPublicTimeline(@Param('trackingNumber') trackingNumber: string) {
+    const parcel = await this.parcelsService.findOneByTrackingNumber(trackingNumber);
+    return { tracking: await this.parcelsService.getTimeline(parcel, { role: 'CUSTOMER' }) };
   }
 
   @Get('hub/in-hub')
@@ -380,7 +402,7 @@ export class ParcelsController {
 
   /**
    * Get lifetime parcel summary for merchant
-   * Shows count and total COD amount for each status category (all time)
+   * Shows counts and COD totals, using collected COD for partial deliveries.
    * GET /parcels/lifetime-summary
    */
   @Get('lifetime-summary')
@@ -429,6 +451,9 @@ export class ParcelsController {
     if (!isAdmin && !isRider && !isHubManager && !merchantId) {
       throw new ForbiddenException('merchantId missing in auth token');
     }
+    if ((isHubManager && !hubId) || (isRider && !riderId)) {
+      throw new ForbiddenException('Parcel access requires an assigned hub or rider');
+    }
 
     const parcel = await this.parcelsService.findOne(
       id,
@@ -437,8 +462,15 @@ export class ParcelsController {
       isRider ? riderId : null,
       isHubManager ? hubId : null,
     );
+    const detail = toParcelDetail(parcel);
+    if (!isRider) {
+      detail.timeline = await this.parcelsService.getTimeline(
+        parcel,
+        isHubManager ? { role: 'HUB', hubId } : { role: isAdmin ? 'ADMIN' : 'MERCHANT' },
+      );
+    }
     return {
-      parcel: toParcelDetail(parcel),
+      parcel: detail,
       message: 'Parcel retrieved successfully',
     };
   }
@@ -590,19 +622,23 @@ export class ParcelsController {
 
   @Delete(':id')
   @HttpCode(HttpStatus.OK)
-  @Roles(UserRole.MERCHANT, UserRole.ADMIN)
+  @Roles(UserRole.MERCHANT, UserRole.ADMIN, UserRole.HUB_MANAGER)
   async remove(
     @Param('id', ParseUUIDPipe) id: string,
     @CurrentUser('role') role: UserRole,
     @CurrentUser('merchantId') merchantId: string,
+    @CurrentUser('hubId') hubId: string,
   ) {
-    const isAdmin = role === UserRole.ADMIN;
-
-    if (!isAdmin && !merchantId) {
+    if (role === UserRole.MERCHANT && !merchantId) {
       throw new ForbiddenException('merchantId missing in auth token');
     }
+    if (role === UserRole.HUB_MANAGER && !hubId) {
+      throw new ForbiddenException('hubId missing in auth token');
+    }
 
-    const result = await this.parcelsService.remove(id, merchantId, isAdmin);
+    const result = await this.parcelsService.remove(id, {
+      role, merchantId: merchantId || null, hubId: hubId || null,
+    });
     return result;
   }
 

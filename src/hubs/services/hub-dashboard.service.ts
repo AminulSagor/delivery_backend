@@ -3,6 +3,10 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Parcel, ParcelStatus } from '../../parcels/entities/parcel.entity';
 import { Rider } from '../../riders/entities/rider.entity';
+import {
+  RIDER_DASHBOARD_ACTIVE_ASSIGNMENT_STATUSES,
+  RIDER_DASHBOARD_STATUS_LABELS,
+} from '../../riders/rider-dashboard-status';
 import { DeliveryVerification } from '../../delivery-verifications/entities/delivery-verification.entity';
 import {
   HubDashboardFlowQueryDto,
@@ -279,13 +283,6 @@ export class HubDashboardService {
   }
 
   async getRiderStatus(hubId: string, query: HubDashboardRiderQueryDto) {
-    const activeAssignmentStatuses = [
-      ParcelStatus.ASSIGNED_TO_RIDER,
-      ParcelStatus.OUT_FOR_DELIVERY,
-      ParcelStatus.IN_TRANSIT,
-      ParcelStatus.DELIVERY_RESCHEDULED,
-    ];
-
     const riderQuery = this.riderRepository
       .createQueryBuilder('rider')
       .leftJoin('rider.user', 'user')
@@ -293,7 +290,7 @@ export class HubDashboardService {
         'rider.assignedParcels',
         'assignedParcel',
         'assignedParcel.status IN (:...activeAssignmentStatuses)',
-        { activeAssignmentStatuses },
+        { activeAssignmentStatuses: RIDER_DASHBOARD_ACTIVE_ASSIGNMENT_STATUSES },
       )
       .select('rider.id', 'id')
       .addSelect('rider.rider_code', 'rider_code')
@@ -333,7 +330,7 @@ export class HubDashboardService {
         photo: row.photo ?? null,
         bike_type: row.bike_type ?? null,
         status,
-        status_label: this.formatRiderStatus(status),
+        status_label: RIDER_DASHBOARD_STATUS_LABELS[status],
         assigned_parcels_count: assignedCount,
         is_active: isActive,
         created_at: row.created_at,
@@ -950,16 +947,6 @@ export class HubDashboardService {
       ? new Date(rider.created_at).getTime()
       : 0;
     return Number.isNaN(timestamp) ? 0 : timestamp;
-  }
-
-  private formatRiderStatus(status: HubDashboardRiderStatus) {
-    const labels: Record<HubDashboardRiderStatus, string> = {
-      [HubDashboardRiderStatus.ALL]: 'All',
-      [HubDashboardRiderStatus.ON_DUTY]: 'On Duty',
-      [HubDashboardRiderStatus.BREAK]: 'Break',
-      [HubDashboardRiderStatus.LEAVE]: 'Leave',
-    };
-    return labels[status];
   }
 
   private formatStatus(status: ParcelStatus | string) {

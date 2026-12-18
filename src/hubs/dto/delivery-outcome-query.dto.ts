@@ -13,6 +13,7 @@ import { Type } from 'class-transformer';
 import { ParcelStatus } from '../../parcels/entities/parcel.entity';
 import { PaginationDto } from '../../common/dto/pagination.dto';
 import { DeliveryType } from '../../common/enums/delivery-type.enum';
+import { UNPROCESSED_DELIVERY_OUTCOMES } from '../../parcels/parcel-return-statuses';
 
 /**
  * Delivery outcome statuses for returns/exchanges
@@ -20,12 +21,7 @@ import { DeliveryType } from '../../common/enums/delivery-type.enum';
  *
  * Note: DELIVERY_RESCHEDULED has separate endpoint (needs re-delivery, not return)
  */
-export const DELIVERY_OUTCOME_STATUSES = [
-  ParcelStatus.PARTIAL_DELIVERY,
-  ParcelStatus.EXCHANGE,
-  ParcelStatus.PAID_RETURN,
-  ParcelStatus.RETURNED,
-] as const;
+export const DELIVERY_OUTCOME_STATUSES = UNPROCESSED_DELIVERY_OUTCOMES;
 
 export class DeliveryOutcomeQueryDto extends PaginationDto {
   @IsOptional()
@@ -48,7 +44,7 @@ export class DeliveryOutcomeQueryDto extends PaginationDto {
   @IsOptional()
   @IsIn(DELIVERY_OUTCOME_STATUSES, {
     message:
-      'Invalid status. Must be one of: PARTIAL_DELIVERY, EXCHANGE, PAID_RETURN, RETURNED',
+      `Invalid status. Must be one of: ${DELIVERY_OUTCOME_STATUSES.join(', ')}`,
   })
   status?: ParcelStatus;
 
