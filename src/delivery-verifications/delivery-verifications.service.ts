@@ -5,9 +5,10 @@ import {
   ForbiddenException,
   Logger,
   InternalServerErrorException,
+  OnModuleInit,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { EntityManager, Repository } from 'typeorm';
 import * as bcrypt from 'bcrypt';
 import * as crypto from 'crypto';
 import { ConfigService } from '@nestjs/config';
@@ -41,8 +42,16 @@ const OTP_BYPASS_STATUS = {
   REJECTED: 'REJECTED' as OtpBypassRequestStatus,
 };
 
+type OtpDispatch = {
+  verification: DeliveryVerification;
+  trackingNumber: string;
+  phone: string;
+  code: string;
+  hash: string;
+};
+
 @Injectable()
-export class DeliveryVerificationsService {
+export class DeliveryVerificationsService implements OnModuleInit {
   private readonly logger = new Logger(DeliveryVerificationsService.name);
 
   constructor(
@@ -50,11 +59,90 @@ export class DeliveryVerificationsService {
     private readonly deliveryVerificationRepo: Repository<DeliveryVerification>,
     @InjectRepository(Parcel)
     private readonly parcelRepo: Repository<Parcel>,
-    @InjectRepository(ReturnChargeConfiguration)
-    private readonly returnChargeConfigRepo: Repository<ReturnChargeConfiguration>,
     private readonly smsService: SmsService,
     private readonly configService: ConfigService,
   ) {}
+
+  onModuleInit() {
+    if (
+      this.demoOtpEnabled() &&
+      this.configService.get('NODE_ENV') !== 'test'
+    ) {
+      throw new Error('Delivery demo OTP is allowed only with NODE_ENV=test');
+    }
+  }
+
+  private demoOtpEnabled() {
+    return (
+      this.configService
+        .get<string>('OTP_DEFAULT_ENABLED', 'false')
+        .toLowerCase() === 'true'
+    );
+  }
+
+  private otpDecision(
+    parcel: Parcel,
+    outcome: ParcelStatus,
+    collectedAmount: number,
+  ) {
+    const expectedAmount = Number(parcel.cod_amount || 0);
+    const hasDifference =
+      Math.round(expectedAmount * 100) !== Math.round(collectedAmount * 100);
+    const required =
+      outcome !== ParcelStatus.DELIVERY_RESCHEDULED &&
+      !(
+        outcome === ParcelStatus.DELIVERED &&
+        expectedAmount > 0 &&
+        !hasDifference
+      );
+    const customer =
+      (outcome === ParcelStatus.DELIVERED ||
+        outcome === ParcelStatus.EXCHANGE) &&
+      expectedAmount === 0 &&
+      collectedAmount === 0;
+    const merchantPhone = parcel.store?.merchant?.user?.phone?.trim() || null;
+    const customerPhone = parcel.customer_phone?.trim() || null;
+    return {
+      expectedAmount,
+      hasDifference,
+      required,
+      merchantPhone,
+      customerPhone,
+      recipient: customer
+        ? OtpRecipientType.CUSTOMER
+        : OtpRecipientType.MERCHANT,
+      phone: customer ? customerPhone : merchantPhone,
+    };
+  }
+
+  private matchesCurrentOtpPolicy(
+    attempt: DeliveryVerification,
+    parcel: Parcel,
+  ) {
+    const policy = this.otpDecision(
+      parcel,
+      attempt.selected_status,
+      Number(attempt.collected_amount),
+    );
+    return (
+      Number(attempt.expected_cod_amount) === policy.expectedAmount &&
+      attempt.requires_otp_verification === policy.required &&
+      attempt.otp_recipient_type === policy.recipient &&
+      (attempt.otp_sent_to_phone ?? null) === policy.phone
+    );
+  }
+
+  private retireAttempt(attempt: DeliveryVerification) {
+    attempt.otp_code = null;
+    attempt.otp_expires_at = null;
+    attempt.verification_status = DeliveryVerificationStatus.OTP_FAILED;
+    if (attempt.otp_bypass_request_status === OTP_BYPASS_STATUS.PENDING) {
+      attempt.otp_bypass_request_status = OTP_BYPASS_STATUS.REJECTED;
+      attempt.otp_bypass_reviewed_at = new Date();
+      attempt.otp_bypass_rejection_reason =
+        'Parcel details changed. A new attempt is required.';
+    }
+  }
 
   private isVerificationFinalized(verification: DeliveryVerification): boolean {
     return (
@@ -101,6 +189,7 @@ export class DeliveryVerificationsService {
   }
 
   private async generateParcelTxIdForCompletion(
+    parcels: Repository<Parcel>,
     prefix: 'MF' | 'ME' | 'MR',
     date: Date,
     currentParcelId: string,
@@ -119,7 +208,7 @@ export class DeliveryVerificationsService {
 
     const txId = `${prefix}${datePart}${randomPart}`;
 
-    const existing = await this.parcelRepo.findOne({
+    const existing = await parcels.findOne({
       where: { parcel_tx_id: txId },
       select: ['id'],
     });
@@ -132,6 +221,7 @@ export class DeliveryVerificationsService {
       }
 
       return this.generateParcelTxIdForCompletion(
+        parcels,
         prefix,
         date,
         currentParcelId,
@@ -142,487 +232,459 @@ export class DeliveryVerificationsService {
     return txId;
   }
 
-  /**
-   * Initiate delivery status update - Step 1
-   *
-   * Rider selects a status and provides collected amount.
-   *
-   * Flow:
-   * 1. Rider selects status (DELIVERED, PARTIAL_DELIVERY, EXCHANGE, DELIVERY_RESCHEDULED, PAID_RETURN, RETURNED)
-   * 2. Rider enters collected amount
-   * 3. System determines if reason is required:
-   *    - Amount differs from expected → reason required
-   *    - Status is DELIVERY_RESCHEDULED, PAID_RETURN, or RETURNED → reason always required
-   * 4. System determines if OTP can be skipped:
-   *    - If DELIVERED and collected amount matches expected amount → no OTP required
-   *    - DELIVERY_RESCHEDULED does not change money and does not require OTP
-   *    - Returns, partial delivery, exchange, paid return, and every amount
-   *      difference require OTP or explicit hub approval
-   * 5. If OTP required, determine recipient:
-   *    - If delivery charge is zero, or DELIVERED is already paid → OTP to Customer
-   *    - All other cases → OTP to Merchant
-   */
+  private readonly deliveryReadyStatuses = [
+    ParcelStatus.ASSIGNED_TO_RIDER,
+    ParcelStatus.OUT_FOR_DELIVERY,
+  ];
+
+  private isCurrentAssignment(
+    verification: DeliveryVerification,
+    parcel: Parcel,
+  ) {
+    return (
+      this.deliveryReadyStatuses.includes(parcel.status) &&
+      parcel.assigned_rider_id === verification.rider_id &&
+      (!parcel.assigned_at ||
+        verification.delivery_attempted_at >= parcel.assigned_at)
+    );
+  }
+
+  private async lockParcel(manager: EntityManager, parcelId: string) {
+    const parcel = await manager.getRepository(Parcel).findOne({
+      where: { id: parcelId },
+      lock: { mode: 'pessimistic_write' },
+    });
+    if (!parcel) {
+      throw new NotFoundException('Parcel not found');
+    }
+    return parcel;
+  }
+
+  private async withActiveAttempt<T>(
+    verificationId: string,
+    action: (
+      verification: DeliveryVerification,
+      manager: EntityManager,
+    ) => Promise<T>,
+  ): Promise<T> {
+    return this.parcelRepo.manager.transaction(async (manager) => {
+      const repo = manager.getRepository(DeliveryVerification);
+      const reference = await repo.findOne({
+        where: { id: verificationId },
+        select: ['id', 'parcel_id'],
+      });
+      if (!reference) {
+        throw new NotFoundException('Verification not found');
+      }
+      const parcel = await this.lockParcel(manager, reference.parcel_id);
+      const current = await repo.findOne({
+        where: { parcel_id: parcel.id },
+        order: { created_at: 'DESC', id: 'DESC' },
+        relations: [
+          'parcel',
+          'parcel.assignedRider',
+          'parcel.store',
+          'parcel.store.merchant',
+          'parcel.store.merchant.user',
+          'rider',
+        ],
+      });
+      if (
+        !current ||
+        current.id !== verificationId ||
+        this.isVerificationFinalized(current) ||
+        !this.isCurrentAssignment(current, parcel) ||
+        !this.matchesCurrentOtpPolicy(current, current.parcel)
+      ) {
+        throw new BadRequestException('This verification is no longer active');
+      }
+      return action(current, manager);
+    });
+  }
+
+  /** Record the proposed outcome and initiate its verification when required. */
   async initiateDelivery(
     parcelId: string,
     riderId: string,
     selectedStatus: ParcelStatus,
-    collectedAmount: number,
+    submittedAmount: number,
     reason?: string,
   ) {
-    // 1. Get parcel with all relations
-    const parcel = await this.parcelRepo.findOne({
-      where: { id: parcelId, assigned_rider_id: riderId },
-      relations: ['store', 'store.merchant', 'store.merchant.user', 'customer'],
-    });
+    const { response, send } = await this.parcelRepo.manager.transaction(
+      async (manager) => {
+        const locked = await this.lockParcel(manager, parcelId);
+        if (locked.assigned_rider_id !== riderId) {
+          throw new NotFoundException(
+            'Parcel not found or not assigned to you',
+          );
+        }
+        return this.initiateAttempt(
+          manager,
+          parcelId,
+          riderId,
+          selectedStatus,
+          submittedAmount,
+          reason,
+        );
+      },
+    );
+    return send
+      ? { ...response, ...(await this.sendReservedOtp(send)) }
+      : response;
+  }
 
+  private async initiateAttempt(
+    manager: EntityManager,
+    parcelId: string,
+    riderId: string,
+    selectedStatus: ParcelStatus,
+    submittedAmount: number,
+    reason?: string,
+  ) {
+    const verifications = manager.getRepository(DeliveryVerification);
+    const parcel = await manager.getRepository(Parcel).findOne({
+      where: { id: parcelId, assigned_rider_id: riderId },
+      relations: ['store', 'store.merchant', 'store.merchant.user'],
+    });
     if (!parcel) {
       throw new NotFoundException('Parcel not found or not assigned to you');
     }
+    if (
+      parcel.status !== ParcelStatus.ASSIGNED_TO_RIDER &&
+      parcel.status !== ParcelStatus.OUT_FOR_DELIVERY
+    ) {
+      throw new BadRequestException('Parcel is not assigned for delivery');
+    }
 
-    // Rider may initiate directly from assignment, or after explicitly accepting
-    // the parcel (which moves it to OUT_FOR_DELIVERY).
-    const deliveryReadyStatuses = [
-      ParcelStatus.ASSIGNED_TO_RIDER,
-      ParcelStatus.OUT_FOR_DELIVERY,
-    ];
-    if (!deliveryReadyStatuses.includes(parcel.status)) {
+    // These values are stored in decimal(10, 2) columns.
+    if (
+      !Number.isFinite(submittedAmount) ||
+      submittedAmount < 0 ||
+      submittedAmount > 99999999.99
+    ) {
       throw new BadRequestException(
-        `Parcel must be ASSIGNED_TO_RIDER or OUT_FOR_DELIVERY to initiate delivery. Current status: ${parcel.status}`,
+        'Collected amount is outside the valid range',
+      );
+    }
+    const noCollection =
+      selectedStatus === ParcelStatus.RETURNED ||
+      selectedStatus === ParcelStatus.DELIVERY_RESCHEDULED;
+    const collectedAmount = noCollection
+      ? 0
+      : Math.round((submittedAmount + Number.EPSILON) * 100) / 100;
+    const policy = this.otpDecision(parcel, selectedStatus, collectedAmount);
+    const { expectedAmount, hasDifference, required: otpRequired } = policy;
+    const reasonRequired =
+      hasDifference ||
+      (REASON_REQUIRED_STATUSES as readonly ParcelStatus[]).includes(
+        selectedStatus,
+      );
+    const trimmedReason = reason?.trim() || null;
+    if (
+      (reasonRequired || trimmedReason) &&
+      (!trimmedReason ||
+        trimmedReason.length < 10 ||
+        trimmedReason.length > 500)
+    ) {
+      throw new BadRequestException(
+        'Provide a reason between 10 and 500 characters',
       );
     }
 
-    // 2. Determine amounts
-    const expectedAmount = Number(parcel.cod_amount) || 0;
-    const hasDifference = Math.abs(collectedAmount - expectedAmount) > 0.01;
-    const amountDifference = collectedAmount - expectedAmount;
-    const skipOtpVerification =
-      (selectedStatus === ParcelStatus.DELIVERED && !hasDifference) ||
-      selectedStatus === ParcelStatus.DELIVERY_RESCHEDULED;
-
-    // 3. Validate: Check if collected amount exceeds expected (potential over-collection)
-    if (collectedAmount > expectedAmount) {
-      // Allow over-collection but require reason
-      if (!reason) {
-        throw new BadRequestException(
-          'Collected amount exceeds expected amount. Please provide a reason for over-collection.',
-        );
-      }
-    }
-
-    // 4. Check if reason is required
-    const statusRequiresReason = (
-      REASON_REQUIRED_STATUSES as readonly ParcelStatus[]
-    ).includes(selectedStatus);
-    const reasonRequired = hasDifference || statusRequiresReason;
-
-    if (reasonRequired && !reason) {
-      const reasonMessage = statusRequiresReason
-        ? `Reason is required for status: ${selectedStatus}`
-        : 'Amount differs from expected. Please provide a reason.';
-
-      throw new BadRequestException(reasonMessage);
-    }
-
-    // 5. Determine OTP recipient
-    // Zero-charge deliveries use the customer as the trusted recipient. Preserve
-    // the previous already-paid delivery rule as well.
-    const hasZeroDeliveryCharge = Number(parcel.delivery_charge || 0) === 0;
-    const isAlreadyPaid =
-      selectedStatus === ParcelStatus.DELIVERED && expectedAmount === 0;
-    const otpRecipientType =
-      hasZeroDeliveryCharge || isAlreadyPaid
-        ? OtpRecipientType.CUSTOMER
-        : OtpRecipientType.MERCHANT;
-
-    // Get phone number for OTP recipient
-    let otpPhone: string | null = null;
-    if (otpRecipientType === OtpRecipientType.CUSTOMER) {
-      otpPhone = parcel.customer_phone;
-    } else {
-      // Use merchant owner's phone, not store's phone
-      otpPhone = parcel.store?.merchant?.user?.phone || null;
-    }
-
-    // 6. Check if a verification already exists for this parcel
-    let existingVerification = await this.deliveryVerificationRepo.findOne({
+    const existing = await verifications.findOne({
       where: { parcel_id: parcelId },
-      order: { created_at: 'DESC' },
+      order: { created_at: 'DESC', id: 'DESC' },
     });
-
-    if (existingVerification) {
-      // A hub-confirmed reschedule starts a new delivery attempt. Keep the old
-      // verification as audit history and create a new record below.
+    if (existing && this.isVerificationFinalized(existing)) {
+      const previousOutcomeAt =
+        existing.delivery_completed_at ?? existing.delivery_attempted_at;
+      // A new assignment can only follow a Hub correction, reschedule or reassignment
+      // through the Hub queue. A retry within the same assignment cannot complete twice.
       if (
-        existingVerification.verification_status ===
-          DeliveryVerificationStatus.OTP_VERIFIED ||
-        existingVerification.verification_status ===
-          DeliveryVerificationStatus.COMPLETED
+        !parcel.assigned_at ||
+        !previousOutcomeAt ||
+        parcel.assigned_at <= previousOutcomeAt
       ) {
-        const isConfirmedNewAttempt =
-          parcel.status === ParcelStatus.ASSIGNED_TO_RIDER &&
-          parcel.hub_confirmation_status === HubConfirmationStatus.CONFIRMED;
-
-        if (isConfirmedNewAttempt) {
-          existingVerification = null;
-        } else {
-          throw new BadRequestException(
-            'Delivery has already been completed for this parcel',
-          );
-        }
+        throw new BadRequestException(
+          'Delivery has already been completed for this assignment',
+        );
       }
-
-      if (!existingVerification) {
-        // Continue to the new-verification branch below.
-      } else {
-        // Retry scenario: rider could not obtain the OTP — update existing record and resend
-        existingVerification.selected_status = selectedStatus;
-        existingVerification.expected_cod_amount = expectedAmount;
-        existingVerification.collected_amount = collectedAmount;
-        existingVerification.has_amount_difference = hasDifference;
-        existingVerification.difference_reason = reason || null;
-        existingVerification.otp_recipient_type = otpRecipientType;
-        existingVerification.otp_sent_to_phone = otpPhone;
-        existingVerification.merchant_phone_used =
-          parcel.store?.merchant?.user?.phone || null;
-        existingVerification.customer_phone_used =
-          parcel.customer_phone || null;
-        existingVerification.requires_otp_verification = !skipOtpVerification;
-        existingVerification.otp_attempts = 0;
-        existingVerification.delivery_attempted_at = new Date();
-        this.resetOtpBypassRequestState(existingVerification);
-
-        parcel.admin_notes = reason || null;
-        parcel.tracking_context = {
-          actor_type: ParcelTrackingActorType.RIDER,
-          actor_id: riderId,
-          source: 'DELIVERY_VERIFICATION',
-        };
-        await this.parcelRepo.save(parcel);
-
-        if (skipOtpVerification) {
-          existingVerification.otp_code = null;
-          existingVerification.otp_sent_at = null;
-          existingVerification.otp_expires_at = null;
-          existingVerification.otp_verified_at = null;
-          existingVerification.otp_verified_by = null;
-          existingVerification.merchant_approved = false;
-          existingVerification.merchant_approved_at = null;
-          existingVerification.verification_status =
-            DeliveryVerificationStatus.PENDING;
-
-          await this.deliveryVerificationRepo.save(existingVerification);
-          await this.completeDelivery(existingVerification.id);
-
-          this.logger.log(
-            `[DELIVERY DIRECT COMPLETE] Parcel: ${parcel.tracking_number}, Status: ${selectedStatus}, ` +
-              `Expected: ${expectedAmount}, Collected: ${collectedAmount}`,
-          );
-
-          return {
-            success: true,
-            verification_id: existingVerification.id,
-            selected_status: selectedStatus,
-            expected_amount: expectedAmount,
-            collected_amount: collectedAmount,
-            has_difference: hasDifference,
-            difference: amountDifference,
-            reason: reason || null,
-            otp_required: false,
-            action_completed: true,
-            message:
-              'Delivery completed successfully. OTP verification was not required.',
-          };
-        }
-
-        if (!otpPhone) {
-          existingVerification.otp_code = null;
-          existingVerification.otp_sent_at = null;
-          existingVerification.otp_expires_at = null;
-          existingVerification.verification_status =
-            DeliveryVerificationStatus.PENDING;
-          await this.deliveryVerificationRepo.save(existingVerification);
-
-          return {
-            success: true,
-            verification_id: existingVerification.id,
-            selected_status: selectedStatus,
-            expected_amount: expectedAmount,
-            collected_amount: collectedAmount,
-            has_difference: hasDifference,
-            difference: amountDifference,
-            reason: reason || null,
-            otp_required: true,
-            otp_available: false,
-            hub_approval_available: true,
-            message: `${otpRecipientType} phone number was not found. Request hub approval to complete this action.`,
-          };
-        }
-
-        const retryOtp = this.generateOtp();
-        const retryHashedOtp = await bcrypt.hash(retryOtp, 10);
-        existingVerification.otp_code = retryHashedOtp;
-        existingVerification.otp_sent_at = new Date();
-        existingVerification.otp_expires_at = new Date(
-          Date.now() + 5 * 60 * 1000,
-        );
-        existingVerification.verification_status =
-          DeliveryVerificationStatus.OTP_SENT;
-
-        await this.deliveryVerificationRepo.save(existingVerification);
-
-        await this.sendOtpSms(
-          otpPhone,
-          retryOtp,
-          parcel.tracking_number,
-          selectedStatus,
-          expectedAmount,
-          collectedAmount,
-          reason,
-          otpRecipientType,
-        );
-
-        const retryRecipientLabel =
-          otpRecipientType === OtpRecipientType.CUSTOMER
-            ? 'customer'
-            : 'merchant';
-        this.logger.log(
-          `[DELIVERY RETRY] Parcel: ${parcel.tracking_number}, re-initiated by rider. OTP resent to: ${retryRecipientLabel}`,
-        );
-
+    } else if (existing) {
+      const sameAssignment = this.isCurrentAssignment(existing, parcel);
+      const samePolicy =
+        sameAssignment && this.matchesCurrentOtpPolicy(existing, parcel);
+      if (
+        samePolicy &&
+        existing.selected_status === selectedStatus &&
+        Number(existing.collected_amount) === collectedAmount &&
+        existing.difference_reason === trimmedReason
+      ) {
         return {
-          success: true,
-          verification_id: existingVerification.id,
-          selected_status: selectedStatus,
-          expected_amount: expectedAmount,
-          collected_amount: collectedAmount,
-          has_difference: hasDifference,
-          difference: amountDifference,
-          reason: reason || null,
-          otp_required: true,
-          otp_available: true,
-          hub_approval_available: true,
-          otp_sent_to: otpRecipientType,
-          otp_phone: this.maskPhone(otpPhone),
-          otp_expires_at: existingVerification.otp_expires_at,
-          message: `OTP resent to ${retryRecipientLabel}. Please enter the 4-digit code to complete.`,
+          response: this.describeInitiation(existing, false),
+          send: null,
         };
       }
+      if (
+        samePolicy &&
+        existing.otp_bypass_request_status === OTP_BYPASS_STATUS.PENDING
+      ) {
+        throw new BadRequestException(
+          'An approval request for this parcel is already pending',
+        );
+      }
+      this.retireAttempt(existing);
+      await verifications.save(existing);
     }
 
-    // 7. Create new verification record
-    // Note: amount_difference is a GENERATED column (auto-calculated by DB)
-    const verification = this.deliveryVerificationRepo.create({
+    const verification = verifications.create({
       parcel_id: parcelId,
       rider_id: riderId,
+    });
+    Object.assign(verification, {
       selected_status: selectedStatus,
       expected_cod_amount: expectedAmount,
       collected_amount: collectedAmount,
-      // amount_difference is auto-calculated: collected_amount - expected_cod_amount
       has_amount_difference: hasDifference,
-      difference_reason: reason || null,
-      requires_otp_verification: !skipOtpVerification,
-      otp_recipient_type: otpRecipientType,
-      otp_sent_to_phone: otpPhone,
-      merchant_phone_used: parcel.store?.merchant?.user?.phone || null,
-      customer_phone_used: parcel.customer_phone || null,
+      difference_reason: trimmedReason,
+      requires_otp_verification: otpRequired,
+      otp_recipient_type: policy.recipient,
+      otp_sent_to_phone: policy.phone,
+      merchant_phone_used: policy.merchantPhone,
+      customer_phone_used: policy.customerPhone,
+      otp_code: null,
+      otp_sent_at: null,
+      otp_expires_at: null,
+      otp_attempts: 0,
+      otp_verified_at: null,
+      otp_verified_by: null,
+      merchant_approved: false,
+      merchant_approved_at: null,
       verification_status: DeliveryVerificationStatus.PENDING,
       delivery_attempted_at: new Date(),
     });
+    this.resetOtpBypassRequestState(verification);
+    await verifications.save(verification);
 
-    await this.deliveryVerificationRepo.save(verification);
-
-    parcel.admin_notes = reason || null;
-    parcel.tracking_context = {
-      actor_type: ParcelTrackingActorType.RIDER,
-      actor_id: riderId,
-      source: 'DELIVERY_VERIFICATION',
-    };
-    await this.parcelRepo.save(parcel);
-
-    if (skipOtpVerification) {
-      await this.completeDelivery(verification.id);
-
-      this.logger.log(
-        `[DELIVERY DIRECT COMPLETE] Parcel: ${parcel.tracking_number}, Status: ${selectedStatus}, ` +
-          `Expected: ${expectedAmount}, Collected: ${collectedAmount}`,
-      );
-
+    if (!otpRequired) {
+      await this.completeDelivery(verification, manager);
       return {
-        success: true,
-        verification_id: verification.id,
-        selected_status: selectedStatus,
-        expected_amount: expectedAmount,
-        collected_amount: collectedAmount,
-        has_difference: hasDifference,
-        difference: amountDifference,
-        reason: reason || null,
-        otp_required: false,
-        action_completed: true,
-        message:
-          'Delivery completed successfully. OTP verification was not required.',
+        response: this.describeInitiation(verification, true),
+        send: null,
       };
     }
+    const send = await this.reserveOtp(verification, parcel, verifications);
+    return { response: this.describeInitiation(verification, false), send };
+  }
 
-    if (!otpPhone) {
-      return {
-        success: true,
-        verification_id: verification.id,
-        selected_status: selectedStatus,
-        expected_amount: expectedAmount,
-        collected_amount: collectedAmount,
-        has_difference: hasDifference,
-        difference: amountDifference,
-        reason: reason || null,
-        otp_required: true,
-        otp_available: false,
-        hub_approval_available: true,
-        message: `${otpRecipientType} phone number was not found. Request hub approval to complete this action.`,
-      };
-    }
-
-    // 7. Generate and send OTP
-    const otp = this.generateOtp();
-    const hashedOtp = await bcrypt.hash(otp, 10);
-
-    verification.otp_code = hashedOtp;
-    verification.otp_sent_at = new Date();
-    verification.otp_expires_at = new Date(Date.now() + 5 * 60 * 1000); // 5 minutes
-    verification.otp_attempts = 0;
-    verification.verification_status = DeliveryVerificationStatus.OTP_SENT;
-
-    await this.deliveryVerificationRepo.save(verification);
-
-    // 8. Send OTP SMS
-    await this.sendOtpSms(
-      otpPhone,
-      otp,
-      parcel.tracking_number,
-      selectedStatus,
-      expectedAmount,
-      collectedAmount,
-      reason,
-      otpRecipientType,
-    );
-
-    const recipientLabel =
-      otpRecipientType === OtpRecipientType.CUSTOMER ? 'customer' : 'merchant';
-    this.logger.log(
-      `[DELIVERY INIT] Parcel: ${parcel.tracking_number}, Status: ${selectedStatus}, ` +
-        `Expected: ${expectedAmount}, Collected: ${collectedAmount}, OTP sent to: ${recipientLabel}`,
-    );
-
+  private describeInitiation(
+    verification: DeliveryVerification,
+    completed: boolean,
+  ) {
+    const otp = this.otpState(verification);
+    const collected = Number(verification.collected_amount);
+    const expected = Number(verification.expected_cod_amount);
     return {
       success: true,
       verification_id: verification.id,
-      selected_status: selectedStatus,
-      expected_amount: expectedAmount,
-      collected_amount: collectedAmount,
-      has_difference: hasDifference,
-      difference: amountDifference,
-      reason: reason || null,
-      otp_required: true,
-      otp_available: true,
-      hub_approval_available: true,
-      otp_sent_to: otpRecipientType,
-      otp_phone: this.maskPhone(otpPhone),
-      otp_expires_at: verification.otp_expires_at,
-      message: `OTP sent to ${recipientLabel}. Please enter the 4-digit code to complete.`,
+      selected_status: verification.selected_status,
+      expected_amount: expected,
+      collected_amount: collected,
+      has_difference: verification.has_amount_difference,
+      difference: Math.round((collected - expected) * 100) / 100,
+      reason: verification.difference_reason,
+      otp_required: verification.requires_otp_verification,
+      ...otp,
+      action_completed: completed,
+      message: completed ? 'Delivery attempt completed.' : otp.message,
     };
   }
 
-  /**
-   * Request OTP - Step 2
-   * Rider provides reason for amount difference
-   */
+  private otpState(verification: DeliveryVerification) {
+    const required = verification.requires_otp_verification;
+    const available =
+      required &&
+      (verification.verification_status === DeliveryVerificationStatus.OTP_SENT ||
+        (verification.verification_status === DeliveryVerificationStatus.PENDING &&
+          !!verification.otp_code)) &&
+      !!verification.otp_expires_at &&
+      verification.otp_expires_at.getTime() > Date.now() &&
+      verification.otp_attempts < 3;
+    const phone = required ? verification.otp_sent_to_phone : null;
+    return {
+      otp_sent:
+        available &&
+        verification.verification_status ===
+          DeliveryVerificationStatus.OTP_SENT,
+      otp_available: available,
+      otp_sent_to: required ? verification.otp_recipient_type : null,
+      otp_phone: phone ? this.maskPhone(phone) : null,
+      otp_expires_at: available ? verification.otp_expires_at : null,
+      hub_approval_available: required,
+      message: available
+        ? 'Enter the OTP for the ' +
+          verification.otp_recipient_type.toLowerCase() +
+          '.'
+        : 'OTP is unavailable. You can retry or request Hub or Admin approval.',
+    };
+  }
+
   async requestOtp(
     verificationId: string,
     riderId: string,
     differenceReason: string,
   ) {
-    const verification = await this.deliveryVerificationRepo.findOne({
-      where: { id: verificationId },
-      relations: ['parcel', 'parcel.store', 'parcel.assignedRider'],
-    });
+    return this.sendExistingOtp(verificationId, riderId, differenceReason);
+  }
 
-    if (!verification) {
-      throw new NotFoundException('Verification not found');
-    }
+  private async sendExistingOtp(
+    verificationId: string,
+    riderId: string,
+    differenceReason?: string,
+  ) {
+    const { response, send } = await this.withActiveAttempt(
+      verificationId,
+      async (verification, manager) => {
+        if (
+          verification.parcel.assigned_rider_id !== riderId ||
+          verification.rider_id !== riderId
+        ) {
+          throw new ForbiddenException(
+            'You are not authorized to request this OTP',
+          );
+        }
+        if (
+          !verification.requires_otp_verification ||
+          this.isVerificationFinalized(verification)
+        ) {
+          throw new BadRequestException('This attempt is not awaiting OTP');
+        }
+        if (verification.otp_sent_at) {
+          const remaining = Math.ceil(
+            (60000 - (Date.now() - verification.otp_sent_at.getTime())) / 1000,
+          );
+          if (remaining > 0) {
+            throw new BadRequestException(
+              'Please wait ' + remaining + ' seconds before resending OTP',
+            );
+          }
+        }
+        if (differenceReason !== undefined && !verification.difference_reason) {
+          const trimmedReason = differenceReason.trim();
+          if (trimmedReason.length < 10 || trimmedReason.length > 500) {
+            throw new BadRequestException(
+              'Provide a reason between 10 and 500 characters',
+            );
+          }
+          if (
+            verification.otp_bypass_request_status === OTP_BYPASS_STATUS.PENDING
+          ) {
+            throw new BadRequestException(
+              'The reason cannot change while approval is pending',
+            );
+          }
+          verification.difference_reason = trimmedReason;
+        }
 
-    // Verify rider owns this verification
-    if (verification.parcel.assigned_rider_id !== riderId) {
-      throw new ForbiddenException(
-        'You are not authorized to request OTP for this delivery',
-      );
-    }
+        const repo = manager.getRepository(DeliveryVerification);
+        const send = await this.reserveOtp(
+          verification,
+          verification.parcel,
+          repo,
+        );
+        return {
+          response: { success: true, ...this.otpState(verification) },
+          send,
+        };
+      },
+    );
+    return send
+      ? { ...response, ...(await this.sendReservedOtp(send)) }
+      : response;
+  }
 
-    // Check if already verified
-    if (
-      verification.verification_status ===
-        DeliveryVerificationStatus.OTP_VERIFIED ||
-      verification.verification_status === DeliveryVerificationStatus.COMPLETED
-    ) {
-      throw new BadRequestException('Delivery already verified');
-    }
+  private async reserveOtp(
+    verification: DeliveryVerification,
+    parcel: Parcel,
+    repo: Repository<DeliveryVerification>,
+  ): Promise<OtpDispatch | null> {
+    const phone = verification.otp_sent_to_phone;
+    if (!phone) return null;
 
-    // Check if OTP failed
-    if (
-      verification.verification_status === DeliveryVerificationStatus.OTP_FAILED
-    ) {
-      throw new BadRequestException(
-        'OTP verification failed. Please contact support.',
-      );
-    }
-
-    const otpPhone =
-      verification.otp_sent_to_phone || verification.merchant_phone_used;
-    if (!otpPhone) {
-      throw new BadRequestException(
-        'OTP recipient phone number not found. Please request hub approval.',
-      );
-    }
-
-    // Generate 4-digit OTP
-    const otp = this.generateOtp();
-    const hashedOtp = await bcrypt.hash(otp, 10);
-
-    // Update verification
-    verification.difference_reason = differenceReason;
-    verification.otp_code = hashedOtp;
+    const code = this.generateOtp();
+    const hash = await bcrypt.hash(code, 10);
+    verification.otp_code = hash;
     verification.otp_sent_at = new Date();
-    verification.otp_expires_at = new Date(Date.now() + 5 * 60 * 1000); // 5 minutes
-    verification.otp_attempts = 0; // Reset attempts
-    verification.verification_status = DeliveryVerificationStatus.OTP_SENT;
+    verification.otp_expires_at = new Date(Date.now() + 300000);
+    verification.otp_attempts = 0;
+    verification.verification_status = DeliveryVerificationStatus.PENDING;
+    await repo.save(verification);
+    return {
+      verification,
+      trackingNumber: parcel.tracking_number,
+      phone,
+      code,
+      hash,
+    };
+  }
 
-    await this.deliveryVerificationRepo.save(verification);
-
-    // Send SMS to the appropriate recipient
-    await this.sendOtpSms(
-      otpPhone,
-      otp,
-      verification.parcel.tracking_number,
+  private async sendReservedOtp({
+    verification,
+    phone,
+    code,
+    hash,
+    trackingNumber,
+  }: OtpDispatch) {
+    // The reservation is committed. The provider never holds the parcel lock.
+    const sent = await this.sendOtpSms(
+      phone,
+      code,
+      trackingNumber,
       verification.selected_status,
-      verification.expected_cod_amount,
-      verification.collected_amount,
-      differenceReason,
+      Number(verification.expected_cod_amount),
+      Number(verification.collected_amount),
+      verification.difference_reason || undefined,
       verification.otp_recipient_type,
     );
-
-    const recipientLabel =
-      verification.otp_recipient_type === OtpRecipientType.CUSTOMER
-        ? 'customer'
-        : 'merchant';
-    this.logger.log(
-      `OTP sent to ${recipientLabel} for parcel ${verification.parcel.tracking_number}`,
+    const status = sent
+      ? DeliveryVerificationStatus.OTP_SENT
+      : DeliveryVerificationStatus.PENDING;
+    const updated = await this.parcelRepo.manager.transaction(
+      async (manager) => {
+        const parcel = await this.lockParcel(manager, verification.parcel_id);
+        if (!this.isCurrentAssignment(verification, parcel)) return null;
+        return manager.getRepository(DeliveryVerification).update(
+          {
+            id: verification.id,
+            otp_code: hash,
+            verification_status: DeliveryVerificationStatus.PENDING,
+          },
+          {
+            verification_status: status,
+            ...(sent ? {} : { otp_code: null, otp_expires_at: null }),
+          },
+        );
+      },
     );
-
+    if (!updated?.affected) {
+      return {
+        ...this.otpState(verification),
+        otp_available: false,
+        otp_sent: false,
+        message: 'This verification changed. Refresh the delivery attempt.',
+      };
+    }
+    verification.verification_status = status;
+    if (!sent) {
+      verification.otp_code = null;
+      verification.otp_expires_at = null;
+    }
     return {
-      success: true,
-      otp_sent: true,
-      otp_sent_to: verification.otp_recipient_type,
-      otp_phone: otpPhone ? this.maskPhone(otpPhone) : null,
-      merchant_phone: verification.merchant_phone_used,
-      otp_expires_at: verification.otp_expires_at,
-      message: `OTP sent to ${recipientLabel}. Please ask ${recipientLabel} for the 4-digit code.`,
+      ...this.otpState(verification),
+      message: sent
+        ? 'OTP sent to the ' +
+          verification.otp_recipient_type.toLowerCase() +
+          '.'
+        : 'OTP could not be sent. You can retry or request Hub or Admin approval.',
     };
   }
 
@@ -631,176 +693,115 @@ export class DeliveryVerificationsService {
    * Rider enters OTP received from merchant
    */
   async verifyOtp(verificationId: string, riderId: string, otpCode: string) {
-    const verification = await this.deliveryVerificationRepo.findOne({
-      where: { id: verificationId },
-      relations: ['parcel'],
-    });
+    const result = await this.withActiveAttempt(
+      verificationId,
+      async (verification, manager) => {
+        // Verify rider owns this verification
+        if (
+          verification.parcel.assigned_rider_id !== riderId ||
+          verification.rider_id !== riderId
+        ) {
+          throw new ForbiddenException(
+            'You are not authorized to verify OTP for this delivery',
+          );
+        }
 
-    if (!verification) {
-      throw new NotFoundException('Verification not found');
-    }
+        if (
+          !verification.otp_code ||
+          (verification.verification_status !==
+            DeliveryVerificationStatus.OTP_SENT &&
+            verification.verification_status !==
+              DeliveryVerificationStatus.PENDING)
+        ) {
+          throw new BadRequestException(
+            'No active OTP. Please request a new code.',
+          );
+        }
 
-    // Verify rider owns this verification
-    if (verification.parcel.assigned_rider_id !== riderId) {
-      throw new ForbiddenException(
-        'You are not authorized to verify OTP for this delivery',
-      );
-    }
+        // Check expiry
+        if (
+          !verification.otp_expires_at ||
+          new Date() > verification.otp_expires_at
+        ) {
+          throw new BadRequestException(
+            'OTP expired. Please request a new OTP.',
+          );
+        }
 
-    // Check if OTP was sent
-    if (
-      verification.verification_status !== DeliveryVerificationStatus.OTP_SENT
-    ) {
-      throw new BadRequestException(
-        'OTP not sent yet. Please request OTP first.',
-      );
-    }
+        // Check attempts
+        if (verification.otp_attempts >= 3) {
+          verification.verification_status =
+            DeliveryVerificationStatus.OTP_FAILED;
+          throw new BadRequestException(
+            'Maximum OTP attempts exceeded. Please contact support.',
+          );
+        }
 
-    // Check expiry
-    if (
-      !verification.otp_expires_at ||
-      new Date() > verification.otp_expires_at
-    ) {
-      throw new BadRequestException('OTP expired. Please request a new OTP.');
-    }
+        const isValid = await bcrypt.compare(otpCode, verification.otp_code);
 
-    // Check attempts
-    if (verification.otp_attempts >= 3) {
-      verification.verification_status = DeliveryVerificationStatus.OTP_FAILED;
-      await this.deliveryVerificationRepo.save(verification);
-      throw new BadRequestException(
-        'Maximum OTP attempts exceeded. Please contact support.',
-      );
-    }
+        if (!isValid) {
+          verification.otp_attempts += 1;
+          if (verification.otp_attempts >= 3) {
+            verification.verification_status =
+              DeliveryVerificationStatus.OTP_FAILED;
+          }
+          await manager.getRepository(DeliveryVerification).save(verification);
 
-    // Verify OTP
-    if (!verification.otp_code) {
-      throw new BadRequestException('OTP not found. Please request a new OTP.');
-    }
-    const isValid = await bcrypt.compare(otpCode, verification.otp_code);
+          const remainingAttempts = 3 - verification.otp_attempts;
+          return {
+            error:
+              'Invalid OTP. Attempts remaining: ' + remainingAttempts + '.',
+          };
+        }
 
-    if (!isValid) {
-      verification.otp_attempts += 1;
-      await this.deliveryVerificationRepo.save(verification);
+        // OTP verified - complete delivery
+        verification.otp_verified_at = new Date();
+        verification.otp_verified_by = verification.otp_recipient_type;
+        verification.merchant_approved = true;
+        verification.merchant_approved_at = new Date();
+        verification.verification_status =
+          DeliveryVerificationStatus.OTP_VERIFIED;
 
-      const remainingAttempts = 3 - verification.otp_attempts;
-      throw new BadRequestException(
-        `Invalid OTP. ${remainingAttempts} attempt${remainingAttempts !== 1 ? 's' : ''} remaining.`,
-      );
-    }
+        if (
+          verification.otp_bypass_request_status === OTP_BYPASS_STATUS.PENDING
+        ) {
+          verification.otp_bypass_request_status = OTP_BYPASS_STATUS.REJECTED;
+          verification.otp_bypass_reviewed_at = new Date();
+          verification.otp_bypass_rejection_reason =
+            'Closed automatically because OTP was verified successfully.';
+          verification.otp_bypass_reviewed_by_hub_manager_id = null;
+        }
 
-    // OTP verified - complete delivery
-    verification.otp_verified_at = new Date();
-    verification.otp_verified_by = verification.otp_recipient_type;
-    verification.merchant_approved = true;
-    verification.merchant_approved_at = new Date();
-    verification.verification_status = DeliveryVerificationStatus.OTP_VERIFIED;
+        await this.completeDelivery(verification, manager);
 
-    if (verification.otp_bypass_request_status === OTP_BYPASS_STATUS.PENDING) {
-      verification.otp_bypass_request_status = OTP_BYPASS_STATUS.REJECTED;
-      verification.otp_bypass_reviewed_at = new Date();
-      verification.otp_bypass_rejection_reason =
-        'Closed automatically because OTP was verified successfully.';
-      verification.otp_bypass_reviewed_by_hub_manager_id = null;
-    }
+        const verifiedBy =
+          verification.otp_recipient_type === OtpRecipientType.CUSTOMER
+            ? 'customer'
+            : 'merchant';
+        this.logger.log(
+          `[OTP VERIFIED] Parcel: ${verification.parcel.tracking_number}, ` +
+            `Status: ${verification.selected_status}, Verified by: ${verifiedBy}`,
+        );
 
-    await this.deliveryVerificationRepo.save(verification);
-
-    await this.completeDelivery(verificationId);
-
-    const verifiedBy =
-      verification.otp_recipient_type === OtpRecipientType.CUSTOMER
-        ? 'customer'
-        : 'merchant';
-    this.logger.log(
-      `[OTP VERIFIED] Parcel: ${verification.parcel.tracking_number}, ` +
-        `Status: ${verification.selected_status}, Verified by: ${verifiedBy}`,
+        return {
+          success: true,
+          verified: true,
+          action_completed: true,
+          message: 'OTP verified successfully. Delivery completed.',
+        };
+      },
     );
-
-    return {
-      success: true,
-      verified: true,
-      message: 'OTP verified successfully. Delivery completed.',
-    };
+    if (result.error) {
+      throw new BadRequestException(result.error);
+    }
+    return result;
   }
 
   /**
    * Resend OTP
    */
   async resendOtp(verificationId: string, riderId: string) {
-    const verification = await this.deliveryVerificationRepo.findOne({
-      where: { id: verificationId },
-      relations: ['parcel', 'parcel.store'],
-    });
-
-    if (!verification) {
-      throw new NotFoundException('Verification not found');
-    }
-
-    // Verify rider owns this verification
-    if (verification.parcel.assigned_rider_id !== riderId) {
-      throw new ForbiddenException(
-        'You are not authorized to resend OTP for this delivery',
-      );
-    }
-
-    const otpPhone =
-      verification.otp_sent_to_phone || verification.merchant_phone_used;
-    if (!otpPhone) {
-      throw new BadRequestException(
-        'OTP recipient phone number not found. Please request hub approval.',
-      );
-    }
-
-    // Check if can resend (1 minute cooldown)
-    if (verification.otp_sent_at) {
-      const timeSinceLastSend = Date.now() - verification.otp_sent_at.getTime();
-      const cooldownMs = 60 * 1000; // 1 minute
-
-      if (timeSinceLastSend < cooldownMs) {
-        const waitSeconds = Math.ceil((cooldownMs - timeSinceLastSend) / 1000);
-        throw new BadRequestException(
-          `Please wait ${waitSeconds} seconds before resending OTP`,
-        );
-      }
-    }
-
-    // Generate new OTP
-    const otp = this.generateOtp();
-    const hashedOtp = await bcrypt.hash(otp, 10);
-
-    // Update verification
-    verification.otp_code = hashedOtp;
-    verification.otp_sent_at = new Date();
-    verification.otp_expires_at = new Date(Date.now() + 5 * 60 * 1000);
-    verification.otp_attempts = 0; // Reset attempts
-    verification.verification_status = DeliveryVerificationStatus.OTP_SENT;
-
-    await this.deliveryVerificationRepo.save(verification);
-
-    // Resend SMS to the appropriate recipient
-    await this.sendOtpSms(
-      otpPhone,
-      otp,
-      verification.parcel.tracking_number,
-      verification.selected_status,
-      verification.expected_cod_amount,
-      verification.collected_amount,
-      verification.difference_reason || undefined,
-      verification.otp_recipient_type,
-    );
-
-    const recipientLabel =
-      verification.otp_recipient_type === OtpRecipientType.CUSTOMER
-        ? 'customer'
-        : 'merchant';
-    return {
-      success: true,
-      otp_sent: true,
-      otp_sent_to: recipientLabel,
-      message: `OTP resent to ${recipientLabel}`,
-      otp_expires_at: verification.otp_expires_at,
-    };
+    return this.sendExistingOtp(verificationId, riderId);
   }
 
   /**
@@ -811,73 +812,78 @@ export class DeliveryVerificationsService {
     riderId: string,
     requestReason?: string,
   ) {
-    const verification = await this.deliveryVerificationRepo.findOne({
-      where: { id: verificationId },
-      relations: ['parcel', 'parcel.assignedRider', 'rider'],
-    });
+    return this.withActiveAttempt(
+      verificationId,
+      async (verification, manager) => {
+        if (
+          verification.parcel.assigned_rider_id !== riderId ||
+          verification.rider_id !== riderId
+        ) {
+          throw new ForbiddenException(
+            'You are not authorized to request hub approval for this delivery',
+          );
+        }
 
-    if (!verification) {
-      throw new NotFoundException('Verification not found');
-    }
+        if (!verification.requires_otp_verification) {
+          throw new BadRequestException(
+            'This delivery does not require OTP verification',
+          );
+        }
 
-    if (verification.parcel.assigned_rider_id !== riderId) {
-      throw new ForbiddenException(
-        'You are not authorized to request hub approval for this delivery',
-      );
-    }
+        if (this.isVerificationFinalized(verification)) {
+          throw new BadRequestException('Delivery already verified');
+        }
 
-    if (!verification.requires_otp_verification) {
-      throw new BadRequestException(
-        'This delivery does not require OTP verification',
-      );
-    }
+        const approvalRequestableStatuses = [
+          DeliveryVerificationStatus.PENDING,
+          DeliveryVerificationStatus.OTP_SENT,
+          DeliveryVerificationStatus.OTP_FAILED,
+        ];
+        if (
+          !approvalRequestableStatuses.includes(
+            verification.verification_status,
+          )
+        ) {
+          throw new BadRequestException(
+            'This action cannot be submitted for hub approval in its current state.',
+          );
+        }
 
-    if (this.isVerificationFinalized(verification)) {
-      throw new BadRequestException('Delivery already verified');
-    }
+        if (
+          verification.otp_bypass_request_status === OTP_BYPASS_STATUS.PENDING
+        ) {
+          throw new BadRequestException(
+            'Hub approval request is already pending',
+          );
+        }
 
-    const approvalRequestableStatuses = [
-      DeliveryVerificationStatus.PENDING,
-      DeliveryVerificationStatus.OTP_SENT,
-      DeliveryVerificationStatus.OTP_FAILED,
-    ];
-    if (
-      !approvalRequestableStatuses.includes(verification.verification_status)
-    ) {
-      throw new BadRequestException(
-        'This action cannot be submitted for hub approval in its current state.',
-      );
-    }
+        const normalizedRequestReason = requestReason?.trim() || null;
 
-    if (verification.otp_bypass_request_status === OTP_BYPASS_STATUS.PENDING) {
-      throw new BadRequestException('Hub approval request is already pending');
-    }
+        verification.otp_bypass_request_status = OTP_BYPASS_STATUS.PENDING;
+        verification.otp_bypass_request_reason = normalizedRequestReason;
+        verification.otp_bypass_requested_at = new Date();
+        verification.otp_bypass_reviewed_at = null;
+        verification.otp_bypass_reviewed_by_hub_manager_id = null;
+        verification.otp_bypass_rejection_reason = null;
 
-    const normalizedRequestReason = requestReason?.trim() || null;
+        await manager.getRepository(DeliveryVerification).save(verification);
 
-    verification.otp_bypass_request_status = OTP_BYPASS_STATUS.PENDING;
-    verification.otp_bypass_request_reason = normalizedRequestReason;
-    verification.otp_bypass_requested_at = new Date();
-    verification.otp_bypass_reviewed_at = null;
-    verification.otp_bypass_reviewed_by_hub_manager_id = null;
-    verification.otp_bypass_rejection_reason = null;
+        this.logger.log(
+          `[OTP BYPASS REQUESTED] Verification: ${verification.id}, Parcel: ${verification.parcel.tracking_number}`,
+        );
 
-    await this.deliveryVerificationRepo.save(verification);
-
-    this.logger.log(
-      `[OTP BYPASS REQUESTED] Verification: ${verification.id}, Parcel: ${verification.parcel.tracking_number}`,
+        return {
+          success: true,
+          request_submitted: true,
+          verification_id: verification.id,
+          otp_bypass_status: verification.otp_bypass_request_status,
+          requested_at: verification.otp_bypass_requested_at,
+          poll_url: `/delivery-verifications/${verification.id}`,
+          message:
+            'Request sent to hub manager. You can complete delivery without OTP after approval.',
+        };
+      },
     );
-
-    return {
-      success: true,
-      request_submitted: true,
-      verification_id: verification.id,
-      otp_bypass_status: verification.otp_bypass_request_status,
-      requested_at: verification.otp_bypass_requested_at,
-      poll_url: `/delivery-verifications/${verification.id}`,
-      message:
-        'Request sent to hub manager. You can complete delivery without OTP after approval.',
-    };
   }
 
   /**
@@ -894,23 +900,36 @@ export class DeliveryVerificationsService {
       );
     }
 
-    const pending = await this.deliveryVerificationRepo
+    const candidates = await this.deliveryVerificationRepo
       .createQueryBuilder('verification')
       .leftJoinAndSelect('verification.parcel', 'parcel')
+      .leftJoinAndSelect('parcel.store', 'store')
+      .leftJoinAndSelect('store.merchant', 'merchant')
+      .leftJoinAndSelect('merchant.user', 'merchantUser')
       .leftJoinAndSelect('verification.rider', 'rider')
       .leftJoinAndSelect('rider.user', 'riderUser')
       .where('verification.otp_bypass_request_status = :status', {
         status: OTP_BYPASS_STATUS.PENDING,
       })
+      .andWhere('parcel.assigned_rider_id = verification.rider_id')
+      .andWhere('parcel.status IN (:...deliveryReadyStatuses)', {
+        deliveryReadyStatuses: this.deliveryReadyStatuses,
+      })
+      .andWhere(
+        '(parcel.assigned_at IS NULL OR verification.delivery_attempted_at >= parcel.assigned_at)',
+      )
       .andWhere(
         isAdmin
           ? '1=1'
-          : '(parcel.current_hub_id = :hubId OR rider.hub_id = :hubId)',
+          : 'COALESCE(parcel.current_hub_id, rider.hub_id) = :hubId',
         isAdmin ? {} : { hubId },
       )
       .orderBy('verification.otp_bypass_requested_at', 'DESC')
       .getMany();
 
+    const pending = candidates.filter((attempt) =>
+      this.matchesCurrentOtpPolicy(attempt, attempt.parcel),
+    );
     return {
       success: true,
       total: pending.length,
@@ -926,6 +945,7 @@ export class DeliveryVerificationsService {
         collected_amount: Number(item.collected_amount),
         difference: Number(item.amount_difference || 0),
         request_reason: item.otp_bypass_request_reason,
+        attempt_reason: item.difference_reason,
         requested_at: item.otp_bypass_requested_at,
         otp_sent_to: item.otp_recipient_type,
         otp_phone: item.otp_sent_to_phone
@@ -952,70 +972,69 @@ export class DeliveryVerificationsService {
       );
     }
 
-    const verification = await this.deliveryVerificationRepo.findOne({
-      where: { id: verificationId },
-      relations: ['parcel', 'parcel.assignedRider', 'rider'],
-    });
+    return this.withActiveAttempt(
+      verificationId,
+      async (verification, manager) => {
+        if (!isAdmin) {
+          const verificationHubId = this.resolveVerificationHubId(verification);
+          if (!verificationHubId || verificationHubId !== hubId) {
+            throw new ForbiddenException(
+              'You are not authorized to review this verification',
+            );
+          }
+        }
 
-    if (!verification) {
-      throw new NotFoundException('Verification not found');
-    }
+        if (!verification.requires_otp_verification) {
+          throw new BadRequestException(
+            'This delivery does not require OTP verification',
+          );
+        }
 
-    if (!isAdmin) {
-      const verificationHubId = this.resolveVerificationHubId(verification);
-      if (!verificationHubId || verificationHubId !== hubId) {
-        throw new ForbiddenException(
-          'You are not authorized to review this verification',
+        if (this.isVerificationFinalized(verification)) {
+          throw new BadRequestException('Delivery already verified');
+        }
+
+        if (
+          verification.otp_bypass_request_status !== OTP_BYPASS_STATUS.PENDING
+        ) {
+          throw new BadRequestException(
+            'No pending hub approval request found',
+          );
+        }
+
+        const approvedAt = new Date();
+        verification.otp_bypass_request_status = OTP_BYPASS_STATUS.APPROVED;
+        verification.otp_bypass_reviewed_at = approvedAt;
+        verification.otp_bypass_reviewed_by_hub_manager_id = reviewerId || null;
+        verification.otp_bypass_rejection_reason = null;
+
+        verification.otp_code = null;
+        verification.otp_sent_at = null;
+        verification.otp_expires_at = null;
+        verification.otp_attempts = 0;
+        verification.otp_verified_at = approvedAt;
+        verification.otp_verified_by = null;
+        verification.merchant_approved = true;
+        verification.merchant_approved_at = approvedAt;
+        verification.verification_status =
+          DeliveryVerificationStatus.OTP_VERIFIED;
+
+        await this.completeDelivery(verification, manager);
+
+        this.logger.log(
+          `[OTP BYPASS APPROVED] Verification: ${verification.id}, Parcel: ${verification.parcel.tracking_number}, Reviewer: ${reviewerId || 'N/A'}, Role: ${userRole}`,
         );
-      }
-    }
 
-    if (!verification.requires_otp_verification) {
-      throw new BadRequestException(
-        'This delivery does not require OTP verification',
-      );
-    }
-
-    if (this.isVerificationFinalized(verification)) {
-      throw new BadRequestException('Delivery already verified');
-    }
-
-    if (verification.otp_bypass_request_status !== OTP_BYPASS_STATUS.PENDING) {
-      throw new BadRequestException('No pending hub approval request found');
-    }
-
-    const approvedAt = new Date();
-    verification.otp_bypass_request_status = OTP_BYPASS_STATUS.APPROVED;
-    verification.otp_bypass_reviewed_at = approvedAt;
-    verification.otp_bypass_reviewed_by_hub_manager_id = reviewerId || null;
-    verification.otp_bypass_rejection_reason = null;
-
-    verification.otp_code = null;
-    verification.otp_sent_at = null;
-    verification.otp_expires_at = null;
-    verification.otp_attempts = 0;
-    verification.otp_verified_at = approvedAt;
-    verification.otp_verified_by = null;
-    verification.merchant_approved = true;
-    verification.merchant_approved_at = approvedAt;
-    verification.verification_status = DeliveryVerificationStatus.OTP_VERIFIED;
-
-    await this.deliveryVerificationRepo.save(verification);
-    await this.completeDelivery(verification.id);
-
-    this.logger.log(
-      `[OTP BYPASS APPROVED] Verification: ${verification.id}, Parcel: ${verification.parcel.tracking_number}, Reviewer: ${reviewerId || 'N/A'}, Role: ${userRole}`,
+        return {
+          success: true,
+          approved: true,
+          verification_id: verification.id,
+          approval_status: verification.otp_bypass_request_status,
+          action_completed: true,
+          message: 'Approval granted. Delivery attempt completed.',
+        };
+      },
     );
-
-    return {
-      success: true,
-      approved: true,
-      verification_id: verification.id,
-      approval_status: verification.otp_bypass_request_status,
-      action_completed: true,
-      message:
-        'Hub manager approved the request. Delivery completed without OTP.',
-    };
   }
 
   /**
@@ -1040,56 +1059,125 @@ export class DeliveryVerificationsService {
       throw new BadRequestException('Rejection reason is required');
     }
 
-    const verification = await this.deliveryVerificationRepo.findOne({
-      where: { id: verificationId },
-      relations: ['parcel', 'parcel.assignedRider', 'rider'],
-    });
+    return this.withActiveAttempt(
+      verificationId,
+      async (verification, manager) => {
+        if (!isAdmin) {
+          const verificationHubId = this.resolveVerificationHubId(verification);
+          if (!verificationHubId || verificationHubId !== hubId) {
+            throw new ForbiddenException(
+              'You are not authorized to review this verification',
+            );
+          }
+        }
 
-    if (!verification) {
-      throw new NotFoundException('Verification not found');
-    }
+        if (this.isVerificationFinalized(verification)) {
+          throw new BadRequestException('Delivery already verified');
+        }
 
-    if (!isAdmin) {
-      const verificationHubId = this.resolveVerificationHubId(verification);
-      if (!verificationHubId || verificationHubId !== hubId) {
-        throw new ForbiddenException(
-          'You are not authorized to review this verification',
+        if (
+          verification.otp_bypass_request_status !== OTP_BYPASS_STATUS.PENDING
+        ) {
+          throw new BadRequestException(
+            'No pending hub approval request found',
+          );
+        }
+
+        verification.otp_bypass_request_status = OTP_BYPASS_STATUS.REJECTED;
+        verification.otp_bypass_reviewed_at = new Date();
+        verification.otp_bypass_reviewed_by_hub_manager_id = reviewerId || null;
+        verification.otp_bypass_rejection_reason = reason;
+
+        await manager.getRepository(DeliveryVerification).save(verification);
+
+        this.logger.log(
+          `[OTP BYPASS REJECTED] Verification: ${verification.id}, Parcel: ${verification.parcel.tracking_number}, Reviewer: ${reviewerId || 'N/A'}, Role: ${userRole}`,
         );
-      }
-    }
 
-    if (this.isVerificationFinalized(verification)) {
-      throw new BadRequestException('Delivery already verified');
-    }
-
-    if (verification.otp_bypass_request_status !== OTP_BYPASS_STATUS.PENDING) {
-      throw new BadRequestException('No pending hub approval request found');
-    }
-
-    verification.otp_bypass_request_status = OTP_BYPASS_STATUS.REJECTED;
-    verification.otp_bypass_reviewed_at = new Date();
-    verification.otp_bypass_reviewed_by_hub_manager_id = reviewerId || null;
-    verification.otp_bypass_rejection_reason = reason;
-
-    await this.deliveryVerificationRepo.save(verification);
-
-    this.logger.log(
-      `[OTP BYPASS REJECTED] Verification: ${verification.id}, Parcel: ${verification.parcel.tracking_number}, Reviewer: ${reviewerId || 'N/A'}, Role: ${userRole}`,
+        return {
+          success: true,
+          approved: false,
+          verification_id: verification.id,
+          approval_status: verification.otp_bypass_request_status,
+          action_completed: false,
+          message: 'Approval request declined.',
+        };
+      },
     );
-
-    return {
-      success: true,
-      approved: false,
-      verification_id: verification.id,
-      approval_status: verification.otp_bypass_request_status,
-      action_completed: false,
-      message: 'Hub manager rejected the OTP bypass request.',
-    };
   }
 
   /**
    * Get verification details
    */
+  async getActiveAttempt(parcelId: string, riderId: string) {
+    if (!riderId) {
+      throw new ForbiddenException('Rider not found for this account');
+    }
+    const parcel = await this.parcelRepo.findOne({
+      where: { id: parcelId, assigned_rider_id: riderId },
+      relations: ['store', 'store.merchant', 'store.merchant.user'],
+    });
+    if (!parcel) {
+      throw new NotFoundException('Parcel not found or not assigned to you');
+    }
+    const latest = await this.deliveryVerificationRepo.findOne({
+      where: { parcel_id: parcelId },
+      order: { created_at: 'DESC', id: 'DESC' },
+    });
+    const active =
+      latest &&
+      !this.isVerificationFinalized(latest) &&
+      this.isCurrentAssignment(latest, parcel) &&
+      this.matchesCurrentOtpPolicy(latest, parcel);
+    return {
+      success: true,
+      data: active
+        ? {
+            verification_id: latest.id,
+            can_replace:
+              latest.otp_bypass_request_status !== OTP_BYPASS_STATUS.PENDING,
+          }
+        : null,
+    };
+  }
+
+  async getOtpPendingParcelIds(parcels: readonly Parcel[], riderId: string) {
+    const assigned = new Map(
+      parcels
+        .filter((parcel) => parcel.assigned_rider_id === riderId)
+        .map((parcel) => [parcel.id, parcel]),
+    );
+    if (!riderId || assigned.size === 0) return new Set<string>();
+
+    // Select the latest attempt before checking its state so an older OTP
+    // cannot reappear when a newer attempt is finalized or unavailable.
+    const attempts = await this.deliveryVerificationRepo
+      .createQueryBuilder('attempt')
+      .distinctOn(['attempt.parcel_id'])
+      .where('attempt.parcel_id IN (:...parcelIds)', {
+        parcelIds: [...assigned.keys()],
+      })
+      .orderBy('attempt.parcel_id', 'ASC')
+      .addOrderBy('attempt.created_at', 'DESC')
+      .addOrderBy('attempt.id', 'DESC')
+      .getMany();
+
+    const pending = new Set<string>();
+    for (const attempt of attempts) {
+      const parcel = assigned.get(attempt.parcel_id);
+      if (
+        parcel &&
+        attempt.otp_bypass_request_status !== OTP_BYPASS_STATUS.PENDING &&
+        this.isCurrentAssignment(attempt, parcel) &&
+        this.matchesCurrentOtpPolicy(attempt, parcel) &&
+        this.otpState(attempt).otp_available
+      ) {
+        pending.add(parcel.id);
+      }
+    }
+    return pending;
+  }
+
   async getVerification(
     verificationId: string,
     userId: string,
@@ -1129,6 +1217,23 @@ export class DeliveryVerificationsService {
       throw new ForbiddenException(
         'You are not authorized to view this verification',
       );
+    }
+
+    if (isRider && !this.isVerificationFinalized(verification)) {
+      const latest = await this.deliveryVerificationRepo.findOne({
+        where: { parcel_id: verification.parcel_id },
+        order: { created_at: 'DESC', id: 'DESC' },
+        select: ['id'],
+      });
+      if (
+        latest?.id !== verification.id ||
+        !this.isCurrentAssignment(verification, verification.parcel) ||
+        !this.matchesCurrentOtpPolicy(verification, verification.parcel)
+      ) {
+        throw new BadRequestException(
+          'This attempt is no longer active. Refresh the parcel.',
+        );
+      }
     }
 
     // Return different data based on role
@@ -1192,11 +1297,7 @@ export class DeliveryVerificationsService {
           ...baseData,
           difference: Number(verification.amount_difference),
           reason: verification.difference_reason,
-          otp_sent_to: verification.otp_recipient_type,
-          otp_phone: verification.otp_sent_to_phone
-            ? this.maskPhone(verification.otp_sent_to_phone)
-            : null,
-          otp_expires_at: verification.otp_expires_at,
+          ...this.otpState(verification),
         },
       };
     }
@@ -1271,17 +1372,21 @@ export class DeliveryVerificationsService {
   /**
    * Complete delivery - Update parcel status and financial fields
    */
-  private async completeDelivery(verificationId: string) {
-    const verification = await this.deliveryVerificationRepo.findOne({
-      where: { id: verificationId },
-      relations: ['parcel', 'parcel.store', 'parcel.delivery_coverage_area'],
+  private async completeDelivery(
+    verification: DeliveryVerification,
+    manager: EntityManager,
+  ) {
+    const parcels = manager.getRepository(Parcel);
+    const parcel = await parcels.findOne({
+      where: { id: verification.parcel_id },
+      relations: ['store', 'delivery_coverage_area'],
     });
-
-    if (!verification) {
-      throw new NotFoundException('Verification not found');
+    if (!parcel || !this.isCurrentAssignment(verification, parcel)) {
+      throw new BadRequestException(
+        'Parcel assignment changed before completion',
+      );
     }
 
-    const parcel = verification.parcel;
     const selectedStatus = verification.selected_status;
     const collectedAmount = Number(verification.collected_amount) || 0;
 
@@ -1312,11 +1417,14 @@ export class DeliveryVerificationsService {
         ? new Date(parcel.created_at)
         : new Date();
       parcel.parcel_tx_id = await this.generateParcelTxIdForCompletion(
+        parcels,
         txPrefix,
         idDate,
         parcel.id,
       );
     }
+
+    parcel.admin_notes = verification.difference_reason;
 
     // ✅ Copy delivery reason from verification to parcel
     if (verification.difference_reason) {
@@ -1344,6 +1452,7 @@ export class DeliveryVerificationsService {
         parcel.delivery_charge_applicable = true;
         parcel.return_charge_applicable = true;
         parcel.return_charge = await this.calculateReturnCharge(
+          manager,
           parcel,
           ReturnStatus.PARTIAL_DELIVERY,
         );
@@ -1357,6 +1466,7 @@ export class DeliveryVerificationsService {
         parcel.delivery_charge_applicable = true;
         parcel.return_charge_applicable = true;
         parcel.return_charge = await this.calculateReturnCharge(
+          manager,
           parcel,
           ReturnStatus.EXCHANGE,
         );
@@ -1370,6 +1480,7 @@ export class DeliveryVerificationsService {
         parcel.delivery_charge_applicable = false;
         parcel.return_charge_applicable = true;
         parcel.return_charge = await this.calculateReturnCharge(
+          manager,
           parcel,
           ReturnStatus.PAID_RETURN,
         );
@@ -1383,6 +1494,7 @@ export class DeliveryVerificationsService {
         parcel.delivery_charge_applicable = false;
         parcel.return_charge_applicable = true;
         parcel.return_charge = await this.calculateReturnCharge(
+          manager,
           parcel,
           ReturnStatus.RETURNED,
         );
@@ -1407,12 +1519,13 @@ export class DeliveryVerificationsService {
         break;
     }
 
-    await this.parcelRepo.save(parcel);
+    await parcels.save(parcel);
 
     // Update verification
     verification.delivery_completed_at = new Date();
     verification.verification_status = DeliveryVerificationStatus.COMPLETED;
-    await this.deliveryVerificationRepo.save(verification);
+    verification.otp_code = null;
+    await manager.getRepository(DeliveryVerification).save(verification);
 
     this.logger.log(
       `[DELIVERY COMPLETED] Parcel: ${parcel.tracking_number}, ` +
@@ -1426,6 +1539,7 @@ export class DeliveryVerificationsService {
    * Calculate return charge based on store configuration and parcel zone
    */
   private async calculateReturnCharge(
+    manager: EntityManager,
     parcel: Parcel,
     returnStatus: ReturnStatus,
   ): Promise<number> {
@@ -1437,13 +1551,15 @@ export class DeliveryVerificationsService {
     const zone = this.determinePricingZone(parcel);
 
     // Look up return charge configuration for this store, status, and zone
-    const config = await this.returnChargeConfigRepo.findOne({
-      where: {
-        store_id: parcel.store_id,
-        return_status: returnStatus,
-        zone: zone,
-      },
-    });
+    const config = await manager
+      .getRepository(ReturnChargeConfiguration)
+      .findOne({
+        where: {
+          store_id: parcel.store_id,
+          return_status: returnStatus,
+          zone: zone,
+        },
+      });
 
     if (!config) {
       // No specific config found, try to find a default or return 0
@@ -1513,18 +1629,15 @@ export class DeliveryVerificationsService {
    * If OTP_DEFAULT_ENABLED=true, returns OTP_DEFAULT_VALUE for all requests (testing/dev only).
    */
   private generateOtp(): string {
-    const defaultEnabled =
-      this.configService
-        .get<string>('OTP_DEFAULT_ENABLED', 'false')
-        .toLowerCase() === 'true';
-    if (defaultEnabled) {
+    if (
+      this.configService.get('NODE_ENV') === 'test' &&
+      this.demoOtpEnabled()
+    ) {
       const defaultOtp = this.configService.get<string>(
         'OTP_DEFAULT_VALUE',
         '1234',
       );
-      this.logger.warn(
-        `[DEFAULT OTP] Using default OTP: ${defaultOtp}. Disable OTP_DEFAULT_ENABLED in production!`,
-      );
+      this.logger.warn('Using a configured test OTP');
       return defaultOtp;
     }
     return crypto.randomInt(1000, 9999).toString();
@@ -1616,16 +1729,16 @@ export class DeliveryVerificationsService {
     }
 
     try {
-      const sendSmsMethod = this.smsService['sendSms'] as (
-        to: string,
-        message: string,
-      ) => Promise<any>;
-      await sendSmsMethod.call(this.smsService, phone, message);
-      this.logger.log(
-        `OTP SMS sent to ${this.maskPhone(phone)} (${recipientType})`,
-      );
-    } catch (error) {
-      this.logger.error(`Failed to send OTP SMS: ${error.message}`);
+      const result = await this.smsService.sendSms(phone, message, {
+        requireDelivery: true,
+      });
+      if (result.success) {
+        this.logger.log('OTP SMS submitted to ' + this.maskPhone(phone));
+      }
+      return result.success;
+    } catch {
+      this.logger.warn('OTP SMS submission failed');
+      return false;
     }
   }
 

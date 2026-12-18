@@ -1,6 +1,7 @@
 import {
   ArrayUnique,
   IsArray,
+  IsBoolean,
   IsInt,
   IsNotEmpty,
   IsOptional,
@@ -23,10 +24,14 @@ export class CompletePickupDto {
   @IsString()
   notes?: string;
 
-  /** Required for exact per-parcel tracking when only part of a pickup is collected. */
+  /** Exact IDs supplied by existing clients that confirm parcel identity at pickup. */
   @IsOptional()
   @IsArray()
   @ArrayUnique()
   @IsUUID('4', { each: true })
   parcel_ids?: string[];
+
+  @IsOptional()
+  @IsBoolean()
+  confirm_on_receipt?: boolean;
 }

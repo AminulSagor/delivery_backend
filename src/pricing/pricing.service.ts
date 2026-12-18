@@ -22,6 +22,7 @@ import { WeightChargeCalculationResult } from './dto/calculate-weight-charge.dto
 import { PricingDefaultConfiguration } from './entities/pricing-default-configuration.entity';
 import { ReturnChargeDefaultConfiguration } from './entities/return-charge-default-configuration.entity';
 import { UpsertPricingDefaultsDto } from './dto/upsert-pricing-defaults.dto';
+import { Store } from '../stores/entities/store.entity';
 
 /**
  * FIXED weight charge values per zone
@@ -85,7 +86,27 @@ export class PricingService {
     private pricingDefaultRepository: Repository<PricingDefaultConfiguration>,
     @InjectRepository(ReturnChargeDefaultConfiguration)
     private returnChargeDefaultRepository: Repository<ReturnChargeDefaultConfiguration>,
+    @InjectRepository(Store)
+    private storeRepository: Repository<Store>,
   ) {}
+
+  async assertMerchantOwnsStore(
+    merchantId: string | null | undefined,
+    storeId: string,
+  ): Promise<void> {
+    if (!merchantId) {
+      throw new NotFoundException('Store not found');
+    }
+
+    const store = await this.storeRepository.findOne({
+      where: { id: storeId, merchant_id: merchantId },
+      select: { id: true },
+    });
+
+    if (!store) {
+      throw new NotFoundException('Store not found');
+    }
+  }
 
   /**
    * Return the complete default matrix. Database values override the safe

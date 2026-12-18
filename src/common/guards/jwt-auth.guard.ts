@@ -2,14 +2,19 @@ import {
   Injectable,
   CanActivate,
   ExecutionContext,
+  InternalServerErrorException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import * as jwt from 'jsonwebtoken';
+import { ConfigService } from '@nestjs/config';
 
 @Injectable()
 export class JwtAuthGuard implements CanActivate {
-  constructor(private reflector: Reflector) {}
+  constructor(
+    private reflector: Reflector,
+    private configService: ConfigService,
+  ) {}
 
   canActivate(context: ExecutionContext): boolean {
     // Check if route is marked as public
@@ -29,9 +34,15 @@ export class JwtAuthGuard implements CanActivate {
     }
 
     const token = authHeader.replace('Bearer ', '');
+    const secret = this.configService.get<string>('JWT_SECRET');
+    if (!secret?.trim() || secret === 'secret') {
+      throw new InternalServerErrorException(
+        'Authentication is not configured',
+      );
+    }
 
     try {
-      const decoded = jwt.verify(token, process.env.JWT_SECRET || 'secret');
+      const decoded = jwt.verify(token, secret);
       request.user = decoded; // Attach user info to request
       return true;
     } catch (error) {

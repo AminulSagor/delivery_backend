@@ -20,6 +20,7 @@ import { ParcelsService } from '../parcels/parcels.service';
 import { PickupRequestsService } from '../pickup-requests/pickup-requests.service';
 import { RiderFinanceService } from './services/riders-finance.service';
 import { CreateRiderDto } from './dto/create-rider.dto';
+import { CreateAdminRiderDto } from './dto/create-admin-rider.dto';
 import { UpdateRiderDto } from './dto/update-rider.dto';
 import { UpdateRiderProfileDto } from './dto/update-rider-profile.dto';
 import { UpdateRiderDocumentsDto } from './dto/update-rider-documents.dto';
@@ -49,6 +50,7 @@ import { RiderApprovalStatus } from '../common/enums/rider-approval-status.enum'
 import { EmergencyStatus } from 'src/common/enums/emergency-type.enum';
 import { CreateEmergencyDto } from './dto/create-emergency.dto';
 import { RiderParcelSummaryQueryDto } from './dto/rider-parcel-summary-query.dto';
+import { DeliveryVerificationsService } from '../delivery-verifications/delivery-verifications.service';
 
 enum RiderReturnTaskTab {
   PENDING = 'pending',
@@ -69,6 +71,7 @@ export class RidersController {
     private readonly parcelsService: ParcelsService,
     private readonly pickupRequestsService: PickupRequestsService,
     private readonly riderFinanceService: RiderFinanceService,
+    private readonly deliveryVerificationsService: DeliveryVerificationsService,
   ) {}
 
   /**
@@ -106,7 +109,7 @@ export class RidersController {
   @Post('admin/create')
   @Roles(UserRole.ADMIN)
   @HttpCode(HttpStatus.CREATED)
-  async createByAdmin(@Body() createRiderDto: CreateRiderDto) {
+  async createByAdmin(@Body() createRiderDto: CreateAdminRiderDto) {
     const rider = await this.ridersService.createByAdmin(createRiderDto);
 
     return {
@@ -145,8 +148,8 @@ export class RidersController {
   ) {
     const data = await this.riderFinanceService.getFinanceSummaryByUserId(
       user.userId,
-      startDate ? new Date(startDate) : undefined,
-      endDate ? new Date(endDate) : undefined,
+      startDate,
+      endDate,
     );
 
     return {
@@ -534,10 +537,11 @@ export class RidersController {
   /**
    * PICKUP SECTION - Pending & Completed tabs
    *
-   * Groups by store+date - same store on same day shows combined pickup_count
+   * Returns each pickup request separately so each request detail and count
+   * stay aligned with the request ID shown to the rider.
    *
    * ?tab=pending   → CONFIRMED (assigned to rider, needs to pickup from merchant)
-   * ?tab=completed → PICKED_UP (completed by this rider)
+   * ?tab=completed → rider-completed pickups waiting for Hub/Admin receipt
    * ?tab=confirmed → alias for completed
    */
   @Get('pickups')
@@ -556,23 +560,24 @@ export class RidersController {
       filter = 'pending';
     }
 
-    // Returns grouped pickups (same store+date combined)
-    const groupedPickups = await this.pickupRequestsService.getRiderPickups(
+    const riderPickups = await this.pickupRequestsService.getRiderPickups(
       user.riderId,
       undefined,
       filter,
     );
 
-    // Format response
-    const data = groupedPickups.map((pickup: any) => ({
+    // Keep request IDs and counts aligned. Grouping multiple requests by
+    // store/date caused the rider detail route to load only one request.
+    const data = riderPickups.map((pickup: any) => ({
       id: pickup.id,
       request_code: pickup.request_code,
-      request_codes: pickup.request_codes, // All request codes in this group
-      pickup_count: pickup.pickup_count,
+      request_codes: pickup.request_code ? [pickup.request_code] : [],
+      pickup_count: pickup.estimated_parcels,
+      picked_up_count: pickup.picked_up_count ?? 0,
       status: pickup.status,
       comment: pickup.comment,
       created_at: pickup.created_at,
-      completed_at: pickup.completed_at,
+      completed_at: pickup.picked_up_at,
       store: pickup.store
         ? {
             id: pickup.store.id,
@@ -632,10 +637,16 @@ export class RidersController {
       user.riderId,
       tab,
     );
+    const otpPending = tab === 'pending'
+      ? await this.deliveryVerificationsService.getOtpPendingParcelIds(parcels, user.riderId)
+      : null;
 
     return {
       success: true,
-      data: parcels.map(toParcelListItem),
+      data: parcels.map((parcel) => ({
+        ...toParcelListItem(parcel),
+        ...(otpPending && { otp_pending: otpPending.has(parcel.id) }),
+      })),
       count: parcels.length,
       tab,
     };
@@ -785,6 +796,16 @@ export class RidersController {
       data: toParcelDetail(parcel),
       message: 'Return details retrieved successfully',
     };
+  }
+
+  @Patch('returns/:id/complete')
+  @Roles(UserRole.RIDER)
+  async completeReturnParcel(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: any,
+  ) {
+    const data = await this.parcelsService.completeRiderReturnParcel(id, user.riderId);
+    return { success: true, data, message: 'Parcel returned to merchant successfully' };
   }
 
   /**
@@ -1060,7 +1081,7 @@ export class RidersController {
     return {
       success: true,
       data: alert,
-      message: 'Emergency alert sent! Support team has been notified.',
+      message: 'Emergency report saved for your hub.',
     };
   }
 }

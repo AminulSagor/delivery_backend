@@ -121,4 +121,30 @@ describe('Rider merchant return tasks', () => {
       ]),
     );
   });
+
+  it('completes only the linked return selected by its assigned rider', async () => {
+    const service = Object.create(ParcelsService.prototype) as ParcelsService;
+    const selectedParcel = { ...returnParcels[0] };
+    const query = {
+      setLock: jest.fn().mockReturnThis(),
+      where: jest.fn().mockReturnThis(),
+      andWhere: jest.fn().mockReturnThis(),
+      getMany: jest.fn().mockResolvedValueOnce([selectedParcel]).mockResolvedValueOnce([]),
+    };
+    const manager = {
+      getRepository: jest.fn().mockReturnValue({ createQueryBuilder: jest.fn().mockReturnValue(query) }),
+      save: jest.fn(),
+    };
+    (service as any).dataSource = { transaction: (work) => work(manager) };
+
+    const result = await service.completeRiderReturnParcel('return-1', 'rider-1');
+
+    expect(query.where).toHaveBeenCalledWith('parcel.assigned_rider_id = :riderId', { riderId: 'rider-1' });
+    expect(query.andWhere).toHaveBeenCalledWith('parcel.id = :parcelId', { parcelId: 'return-1' });
+    expect(query.andWhere).toHaveBeenCalledWith('parcel.original_parcel_id IS NOT NULL');
+    expect(result.parcels).toEqual([{ id: 'return-1', parcel_id: 'MR1001', status: ParcelStatus.RETURN_TO_MERCHANT }]);
+    expect(selectedParcel.completed_at).toBeInstanceOf(Date);
+    await expect(service.completeRiderReturnParcel('return-1', 'rider-1')).rejects.toThrow('No pending return parcels');
+    expect(manager.save).toHaveBeenCalledTimes(1);
+  });
 });

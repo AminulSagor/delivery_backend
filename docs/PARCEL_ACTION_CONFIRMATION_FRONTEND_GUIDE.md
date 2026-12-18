@@ -4,10 +4,13 @@ This guide covers parcel workflow items 4, 5, 7, 11, 16, 17, 20, and 22.
 
 ## Confirmed behavior
 
-- A rider action immediately removes the parcel from the rider's Pending tab and adds it to today's Completed tab.
-- The hub may correct that action as part of Confirm & Complete.
+- A completed rider attempt immediately moves the parcel from Pending to today's
+  Completed tab. A protected outcome waits for valid OTP or Hub/Admin approval.
+  See [Rider verification and approval](RIDER_PROTECTED_ACTION_APPROVAL_FRONTEND_GUIDE.md).
+- Hub confirmation settles the recorded outcome and the cash received. Outcome changes and refunds require a separate workflow.
 - A reschedule is counted only when the hub confirms it.
-- A confirmed reschedule is automatically assigned to the same rider. Its operational `status` becomes `ASSIGNED_TO_RIDER`, while `rider_action_status` remains `DELIVERY_RESCHEDULED` for the completed attempt.
+- A confirmed reschedule moves to Rescheduled without an assigned rider. Its completed attempt keeps `rider_action_status: DELIVERY_RESCHEDULED`. The Hub can assign it again.
+- An unfinished delivery remains in the Rider's Pending list after the Dhaka day changes.
 - Rider transfer accepts only parcels whose current status is `ASSIGNED_TO_RIDER`. It never changes `reschedule_count`.
 - All "today" task endpoints use the Bangladesh calendar day (`Asia/Dhaka`).
 - A reschedule date is not required because the current rider form does not collect one.
@@ -43,7 +46,8 @@ Response:
   "difference": -1260,
   "reason": "Customer is unavailable today and requested another delivery attempt",
   "otp_required": false,
-  "message": "Delivery completed successfully. OTP verification was not required."
+  "action_completed": true,
+  "message": "Delivery attempt completed."
 }
 ```
 
@@ -75,7 +79,7 @@ Use `rider_action_status` for the Completed-tab badge. `status` is the parcel's 
 ## 2. Hub loads COD and pending actions
 
 ```http
-GET /hubs/parcels/cleared-deliveries?rider_id=:riderId&page=1&limit=100
+GET /hubs/parcels/cleared-deliveries?rider_id=:riderId&confirmable_only=true&page=1&limit=10
 Authorization: Bearer <hub-manager-token>
 ```
 
@@ -103,9 +107,8 @@ Frontend rules:
 - `parcel_ids` is required by Confirm & Complete; never send an empty selection.
 - Display `action_status` in the action/status column.
 - Enable selection only when `can_confirm` is `true`.
-- The counted cash total is the sum of `collectable_amount` for selected rows.
-- Keep status dropdown changes in local state and send them in `corrections`.
-- `merchant_amount_status` is `PENDING`, `AVAILABLE`, or `NOT_APPLICABLE`.
+- Expected cash equals the sum of `collectable_amount` for selected rows. Counted cash is entered by the Hub manager. Include `summary.previous_due_amount` to preview the total due.
+- Merchant parcel views can show customer cash collected as soon as the attempt completes. Available balance comes from the Merchant finance ledger. Cash confirmation does not release ledger balances until the Merchant release rule is approved.
 - Filter parcel actions with `status=DELIVERED` (and other parcel statuses). Filter COD independently with `codStatus=PENDING`, `codStatus=COLLECTED`, `codStatus=REFUNDED`, or `codStatus=NOT_APPLICABLE`.
 
 ## 3. Hub confirms selected rows
@@ -118,7 +121,7 @@ Authorization: Bearer <hub-manager-token>
 Content-Type: application/json
 ```
 
-Request without corrections:
+Request:
 
 ```json
 {
@@ -126,51 +129,11 @@ Request without corrections:
     "9e1f6e5a-5f28-4300-89af-e273d6316ff4",
     "aa808512-5454-430f-88ec-a116f7ac77f7"
   ],
-  "counted_amount": 500
+  "counted_amount": 0
 }
 ```
 
-Request with a hub correction (`DELIVERED` changed to `DELIVERY_RESCHEDULED`):
-
-```json
-{
-  "parcel_ids": [
-    "9e1f6e5a-5f28-4300-89af-e273d6316ff4",
-    "aa808512-5454-430f-88ec-a116f7ac77f7"
-  ],
-  "counted_amount": 0,
-  "corrections": [
-    {
-      "parcel_id": "aa808512-5454-430f-88ec-a116f7ac77f7",
-      "action_status": "DELIVERY_RESCHEDULED"
-    }
-  ]
-}
-```
-
-If the COD state also needs correction, add it to the same correction object:
-
-```json
-{
-  "parcel_id": "aa808512-5454-430f-88ec-a116f7ac77f7",
-  "action_status": "RETURNED",
-  "cod_status": "REFUNDED"
-}
-```
-
-Valid correction values for this screen are:
-
-```text
-DELIVERED
-PARTIAL_DELIVERY
-EXCHANGE
-PAID_RETURN
-RETURNED
-RETURN_TO_MERCHANT
-DELIVERY_RESCHEDULED
-CANCELLED
-ASSIGNED_TO_RIDER
-```
+The request requires unique parcel UUIDs and a nonnegative amount with up to two decimal places. Enter `0` explicitly if the Hub received no cash. Counted cash above selected expected cash plus previous due is rejected. The optional legacy `corrections` field accepts entries that preserve the recorded outcome and confirmation COD state.
 
 Successful response:
 
@@ -201,34 +164,41 @@ Successful response:
         "parcel_id": "9e1f6e5a-5f28-4300-89af-e273d6316ff4",
         "previous_action": "DELIVERY_RESCHEDULED",
         "confirmed_action": "DELIVERY_RESCHEDULED",
-        "status": "ASSIGNED_TO_RIDER",
+        "status": "DELIVERY_RESCHEDULED",
         "cod_status": "NOT_APPLICABLE",
         "reschedule_count": 1,
-        "automatically_reassigned": true
+        "automatically_reassigned": false
       },
       {
         "parcel_id": "aa808512-5454-430f-88ec-a116f7ac77f7",
-        "previous_action": "DELIVERED",
+        "previous_action": "DELIVERY_RESCHEDULED",
         "confirmed_action": "DELIVERY_RESCHEDULED",
-        "status": "ASSIGNED_TO_RIDER",
+        "status": "DELIVERY_RESCHEDULED",
         "cod_status": "NOT_APPLICABLE",
         "reschedule_count": 1,
-        "automatically_reassigned": true
+        "automatically_reassigned": false
       }
     ],
-    "current_balance": 160
+    "current_balance": 160,
+    "settlement_id": "22cea2ba-801c-4a30-937b-f7437da61606",
+    "previous_due_amount": 0,
+    "new_due_amount": 0,
+    "discrepancy_amount": 0,
+    "settlement_status": "COMPLETED"
   }
 }
 ```
 
 After success:
 
-- Clear selected row IDs and local corrections.
+- Clear selected row IDs.
 - Clear the counted amount input.
 - Refresh the COD list, rider dashboard, pending tasks, completed tasks, processed lists, and rider-transfer list.
-- A confirmed reschedule can appear again as a new Pending delivery assigned today. Its completed attempt still has `rider_action_status: DELIVERY_RESCHEDULED`.
+- A confirmed reschedule appears in Rescheduled. The Rider's completed attempt remains visible in today's history.
 
-The operation is transactional. If any selected ID is not pending confirmation for that rider, the request fails without confirming or counting any selected row. Retrying cannot increment a reschedule twice.
+The operation records the parcel confirmations, the Hub cash received, and the Rider settlement together. A stale or mixed selection fails as a batch. Rider due is selected expected cash plus opening due minus counted cash. The Rider dashboard exposes it as `cash_settlement_due`, separate from delivery earnings and expected customer COD.
+
+`POST /hubs/riders/:riderId/settlement/record` uses this same confirmation flow. Its request keeps `cash_received` and also requires `parcel_ids`. Settlement preview and history remain available under the existing Rider routes.
 
 ## 4. Processed and hub-transfer lists
 
@@ -236,7 +206,7 @@ The operation is transactional. If any selected ID is not pending confirmation f
 GET /hubs/parcels/rescheduled
 ```
 
-This endpoint returns only unassigned `DELIVERY_RESCHEDULED` parcels. Rider reschedules awaiting confirmation and confirmed auto-reassignments do not appear here.
+This endpoint returns unassigned `DELIVERY_RESCHEDULED` parcels that have no pending Rider confirmation.
 
 ```http
 GET /hubs/parcels/outgoing

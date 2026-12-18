@@ -9,6 +9,7 @@ import {
   UseGuards,
   ParseUUIDPipe,
   Query,
+  Request,
 } from '@nestjs/common';
 import { PricingService } from './pricing.service';
 import { CreatePricingConfigurationDto } from './dto/create-pricing-configuration.dto';
@@ -76,7 +77,16 @@ export class PricingController {
    */
   @Get('store/:storeId')
   @Roles(UserRole.ADMIN, UserRole.MERCHANT)
-  findAllForStore(@Param('storeId', ParseUUIDPipe) storeId: string) {
+  async findAllForStore(
+    @Param('storeId', ParseUUIDPipe) storeId: string,
+    @Request() req: { user: { role: UserRole; merchantId?: string | null } },
+  ) {
+    if (req.user.role === UserRole.MERCHANT) {
+      await this.pricingService.assertMerchantOwnsStore(
+        req.user.merchantId,
+        storeId,
+      );
+    }
     return this.pricingService.findAllForStore(storeId);
   }
 
@@ -133,7 +143,16 @@ export class PricingController {
    */
   @Get('return-charges/store/:storeId')
   @Roles(UserRole.ADMIN, UserRole.MERCHANT)
-  getReturnChargesForStore(@Param('storeId', ParseUUIDPipe) storeId: string) {
+  async getReturnChargesForStore(
+    @Param('storeId', ParseUUIDPipe) storeId: string,
+    @Request() req: { user: { role: UserRole; merchantId?: string | null } },
+  ) {
+    if (req.user.role === UserRole.MERCHANT) {
+      await this.pricingService.assertMerchantOwnsStore(
+        req.user.merchantId,
+        storeId,
+      );
+    }
     return this.pricingService.getReturnChargesForStore(storeId);
   }
 

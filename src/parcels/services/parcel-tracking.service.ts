@@ -1,8 +1,9 @@
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { EntityManager, In, Repository } from 'typeorm';
+import { EntityManager, FindOptionsWhere, In, Repository } from 'typeorm';
 import { Parcel, ParcelStatus } from '../entities/parcel.entity';
 import { ParcelTrackingEvent } from '../entities/parcel-tracking-event.entity';
+import { buildParcelTimeline, type TimelineAudience } from '../parcel-timeline';
 import {
   PARCEL_STATUS_EVENT,
   ParcelTrackingActorType,
@@ -41,6 +42,58 @@ export class ParcelTrackingService {
     parcel.returnParcels = await this.findReturnDescendants(parcel.id);
 
     return parcel;
+  }
+
+  async timelineFor(parcel: Parcel, audience: TimelineAudience) {
+    const linkedIds = (parcel.returnParcels ?? []).map(({ id }) => id);
+    const linkedScope = { id: In(linkedIds), merchant_id: parcel.merchant_id };
+    const linkedReturns =
+      linkedIds.length && parcel.merchant_id
+        ? await this.parcelRepository.find({
+            where:
+              audience.role === 'HUB'
+                ? [
+                    { ...linkedScope, current_hub_id: audience.hubId },
+                    { ...linkedScope, store: { hub_id: audience.hubId } },
+                  ]
+                : linkedScope,
+            relations: ['currentHub', 'originHub', 'destinationHub'],
+            order: { created_at: 'ASC', id: 'ASC' },
+          })
+        : [];
+
+    const staff = audience.role === 'ADMIN' || audience.role === 'HUB';
+    const eventScope: FindOptionsWhere<ParcelTrackingEvent>[] = [];
+    if (staff) eventScope.push({ parcel_id: parcel.id, is_public: false });
+    if (linkedReturns.length) {
+      eventScope.push({
+        parcel_id: In(linkedReturns.map(({ id }) => id)),
+        ...(staff ? {} : { is_public: true }),
+      });
+    }
+    const extraEvents = eventScope.length
+      ? await this.eventRepository.find({ where: eventScope })
+      : [];
+    const byParcel = new Map<string, ParcelTrackingEvent[]>();
+    for (const event of extraEvents) {
+      const group = byParcel.get(event.parcel_id) ?? [];
+      group.push(event);
+      byParcel.set(event.parcel_id, group);
+    }
+
+    const ownEvents = [
+      ...(parcel.tracking_events ?? []),
+      ...(byParcel.get(parcel.id) ?? []),
+    ];
+    const entries = ownEvents.map((event) => ({ parcel, event }));
+    for (const linked of linkedReturns) {
+      const events = this.withLegacyFallback(
+        linked,
+        byParcel.get(linked.id) ?? [],
+      );
+      entries.push(...events.map((event) => ({ parcel: linked, event })));
+    }
+    return buildParcelTimeline(parcel, linkedReturns, entries, audience);
   }
 
   async record(

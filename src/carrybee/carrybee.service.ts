@@ -2,6 +2,7 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ForbiddenException,
   Logger,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -12,6 +13,7 @@ import { Merchant } from '../merchant/entities/merchant.entity';
 import { Parcel, ParcelStatus } from '../parcels/entities/parcel.entity';
 import { ThirdPartyProvider } from '../third-party-providers/entities/third-party-provider.entity';
 import { CoverageArea } from '../coverage-areas/entities/coverage-area.entity';
+import { Hub } from '../hubs/entities/hub.entity';
 import { CarrybeeApiService } from './carrybee-api.service';
 import { SyncStoreToCarrybeeDto } from './dto/sync-store-to-carrybee.dto';
 import {
@@ -44,7 +46,25 @@ export class CarrybeeService {
     @InjectRepository(CoverageArea)
     private readonly coverageAreaRepository: Repository<CoverageArea>,
     private readonly carrybeeApiService: CarrybeeApiService,
+    @InjectRepository(Hub)
+    private readonly hubRepository: Repository<Hub>,
   ) {}
+
+  async assertHubThirdPartyEnabled(hubId?: string): Promise<void> {
+    if (!hubId) {
+      throw new ForbiddenException('Your account is not assigned to a hub.');
+    }
+
+    const hub = await this.hubRepository.findOne({
+      where: { id: hubId },
+      select: { third_party_enabled: true },
+    });
+    if (!hub?.third_party_enabled) {
+      throw new ForbiddenException(
+        'Third-party delivery is disabled for your hub.',
+      );
+    }
+  }
 
   private getCarrybeeAssignmentStoreId(): string {
     const storeId = this.configService.get<string>(
@@ -707,12 +727,7 @@ export class CarrybeeService {
     // 1. Find parcel
     const parcel = await this.parcelRepository.findOne({
       where: { id: parcelId },
-      relations: [
-        'store',
-        'store.merchant',
-        'store.merchant.user',
-        'delivery_coverage_area',
-      ],
+      relations: ['store', 'delivery_coverage_area'],
     });
 
     if (!parcel) throw new NotFoundException(`Parcel not found`);
@@ -739,18 +754,9 @@ export class CarrybeeService {
     if (parcel.delivery_provider === DeliveryProvider.CARRYBEE)
       throw new BadRequestException('Already assigned to Carrybee');
 
-    // 5. Check Store & Sync
+    // 5. Load the merchant store for order instructions.
     const store = parcel.store;
     if (!store) throw new BadRequestException('Parcel has no associated store');
-
-    if (!store.is_carrybee_synced || !store.carrybee_store_id) {
-      // FIX 2: Call the new internal method, NOT the public controller method
-      await this.internalSyncStore(store);
-    }
-
-    // Re-check
-    if (!store.carrybee_store_id)
-      throw new BadRequestException('Store failed to sync with Carrybee');
 
     // 6. Validate Data
     if (!parcel.product_weight || parcel.product_weight <= 0)

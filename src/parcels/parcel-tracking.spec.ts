@@ -615,6 +615,8 @@ describe('parcel lifecycle tracking', () => {
     expect(completed.tracking.is_return_completed).toBe(true);
     expect(completed.tracking.is_journey_complete).toBe(true);
     expect(completed.tracking.linked_parcels.active_return).toBeNull();
+    parcel.returnParcels[0].status = ParcelStatus.RETURN_TO_MERCHANT;
+    expect(toParcelDetail(parcel).tracking.is_return_completed).toBe(true);
   });
 
   it('generates stable tracking numbers for chained return parcels', async () => {
@@ -634,7 +636,9 @@ describe('parcel lifecycle tracking', () => {
     ).resolves.toHaveLength(50);
   });
 
-  it('commits the original status, return parcel, and tracking event in one transaction', async () => {
+  it.each([ParcelStatus.RETURNED, ParcelStatus.PAID_RETURN, ParcelStatus.PARTIAL_DELIVERY, ParcelStatus.EXCHANGE])(
+    'creates one linked return and preserves the original %s outcome',
+    async (status) => {
     const service = Object.create(ParcelsService.prototype) as ParcelsService;
     const original: any = {
       id: 'original-1',
@@ -646,7 +650,9 @@ describe('parcel lifecycle tracking', () => {
         phone_number: '01700000000',
       },
       merchant: null,
-      status: ParcelStatus.RETURNED_TO_HUB,
+      status,
+      current_hub_id: 'hub-1',
+      cod_cleared_at: date('2026-01-01T12:00:00Z'),
       tracking_number: 'TRACK-1',
       merchant_order_id: 'ORDER-1',
       customer_address: 'Customer address',
@@ -659,15 +665,11 @@ describe('parcel lifecycle tracking', () => {
       created_at: date('2026-01-01T08:00:00Z'),
       updated_at: date('2026-01-01T12:00:00Z'),
     };
-    const updateBuilder = {
-      update: jest.fn().mockReturnThis(),
-      set: jest.fn().mockReturnThis(),
-      where: jest.fn().mockReturnThis(),
-      andWhere: jest.fn().mockReturnThis(),
-      execute: jest.fn().mockResolvedValue({ affected: 1 }),
-    };
     const manager = {
-      createQueryBuilder: jest.fn(() => updateBuilder),
+      findOne: jest.fn().mockResolvedValueOnce(original).mockResolvedValueOnce(null),
+      findOneOrFail: jest.fn().mockResolvedValue(original),
+      create: jest.fn((_entity, value) => value),
+      update: jest.fn(),
       save: jest.fn(async (_entity, parcel) => {
         parcel.id = 'return-1';
         return parcel;
@@ -702,7 +704,13 @@ describe('parcel lifecycle tracking', () => {
     expect((service as any).dataSource.transaction).toHaveBeenCalledTimes(1);
     expect(manager.save).toHaveBeenCalledWith(
       Parcel,
-      expect.objectContaining({ tracking_number: 'RTN-TRACK-1' }),
+      expect.objectContaining({
+        tracking_number: 'RTN-TRACK-1',
+        original_parcel_id: 'original-1',
+        status: ParcelStatus.IN_HUB,
+        current_hub_id: 'hub-1',
+        cod_amount: 0,
+      }),
     );
     expect(
       (service as any).parcelTrackingService.ensurePersistedBaseline,
@@ -711,11 +719,56 @@ describe('parcel lifecycle tracking', () => {
       'original-1',
       expect.objectContaining({
         related_parcel_id: 'return-1',
-        to_status: ParcelStatus.RETURN_TO_MERCHANT,
+        from_status: status,
+        to_status: status,
       }),
       manager,
     );
     expect((service as any).parcelRepository.save).not.toHaveBeenCalled();
-    expect(result.original_parcel.status).toBe(ParcelStatus.RETURN_TO_MERCHANT);
+    expect(manager.update).not.toHaveBeenCalled();
+    expect(result.original_parcel.status).toBe(status);
+
+    manager.findOne.mockResolvedValueOnce(original).mockResolvedValueOnce(result.return_parcel);
+    await expect(service.markReturnToMerchant('original-1', null)).rejects.toThrow('already exists');
+    expect(manager.save).toHaveBeenCalledTimes(1);
+  });
+
+  it.each<[ParcelStatus, Date | null, string]>([
+    [ParcelStatus.DELIVERED, new Date(), 'Cannot create a return parcel'],
+    [ParcelStatus.PAID_RETURN, null, 'Confirm cash collection'],
+  ])('rejects a return from %s when it is outside Unprocessed', async (status, codClearedAt, message) => {
+    const service = Object.create(ParcelsService.prototype) as ParcelsService;
+    const manager = {
+      findOne: jest.fn().mockResolvedValueOnce({ status, cod_cleared_at: codClearedAt }).mockResolvedValueOnce(null),
+      save: jest.fn(),
+    };
+    (service as any).dataSource = { transaction: (work) => work(manager) };
+
+    await expect(service.markReturnToMerchant('original-1', 'hub-1')).rejects.toThrow(message);
+    expect(manager.save).not.toHaveBeenCalled();
+  });
+
+  it('reschedules a cash-confirmed outcome only while it has no linked return', async () => {
+    const service = Object.create(ParcelsService.prototype) as ParcelsService;
+    const parcel = {
+      id: 'original-1',
+      status: ParcelStatus.PAID_RETURN,
+      cod_cleared_at: new Date(),
+      assigned_rider_id: 'rider-1',
+    };
+    const manager = {
+      findOne: jest.fn().mockImplementation(async () => ({ ...parcel })),
+      existsBy: jest.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true),
+      save: jest.fn(),
+    };
+    (service as any).dataSource = { transaction: (work) => work(manager) };
+    (service as any).logger = { log: jest.fn() };
+
+    await expect(service.markAsRescheduled(parcel.id, 'hub-1')).resolves.toMatchObject({
+      status: ParcelStatus.DELIVERY_RESCHEDULED,
+      assigned_rider_id: null,
+    });
+    await expect(service.markAsRescheduled(parcel.id, 'hub-1')).rejects.toThrow('cannot be rescheduled');
+    expect(manager.save).toHaveBeenCalledTimes(1);
   });
 });

@@ -11,6 +11,7 @@ import {
   DataSource,
   EntityManager,
   In,
+  MoreThan,
   Not,
   Repository,
 } from 'typeorm';
@@ -22,6 +23,7 @@ import { PickupRequest } from '../pickup-requests/entities/pickup-request.entity
 import { Hub } from '../hubs/entities/hub.entity';
 import { Staff } from '../staff/entities/staff.entity';
 import { CreateRiderDto } from './dto/create-rider.dto';
+import { CreateAdminRiderDto } from './dto/create-admin-rider.dto';
 import { UpdateRiderDto } from './dto/update-rider.dto';
 import { UpdateRiderProfileDto } from './dto/update-rider-profile.dto';
 import { UpdateRiderDocumentsDto } from './dto/update-rider-documents.dto';
@@ -268,7 +270,7 @@ export class RidersService {
   /**
    * Create rider by Admin (manual hub assignment required)
    */
-  async createByAdmin(createRiderDto: CreateRiderDto): Promise<Rider> {
+  async createByAdmin(createRiderDto: CreateAdminRiderDto): Promise<Rider> {
     if (!createRiderDto.hub_id) {
       throw new BadRequestException(
         'hub_id is required when creating rider as admin',
@@ -317,6 +319,9 @@ export class RidersService {
       }
     }
 
+    const permanentAddress =
+      createRiderDto.permanent_address?.trim() || createRiderDto.present_address;
+
     // Use transaction to ensure atomicity
     const queryRunner = this.dataSource.createQueryRunner();
     await queryRunner.connect();
@@ -352,7 +357,7 @@ export class RidersService {
         nid_number: createRiderDto.nid_number,
         license_no: createRiderDto.license_no,
         present_address: createRiderDto.present_address,
-        permanent_address: createRiderDto.permanent_address,
+        permanent_address: permanentAddress,
         fixed_salary: createRiderDto.fixed_salary,
         commission_per_delivery: createRiderDto.commission_per_delivery,
         bank_name: createRiderDto.bank_name,
@@ -382,7 +387,7 @@ export class RidersService {
         nid_number: createRiderDto.nid_number,
         license_no: createRiderDto.license_no,
         present_address: createRiderDto.present_address,
-        permanent_address: createRiderDto.permanent_address,
+        permanent_address: permanentAddress,
         fixed_salary: createRiderDto.fixed_salary,
         bank_name: createRiderDto.bank_name,
         bank_account_number: createRiderDto.bank_account_number,
@@ -398,16 +403,13 @@ export class RidersService {
 
       await queryRunner.manager.save(Staff, staff);
 
-      // Commit transaction
-      await queryRunner.commitTransaction();
-
-      // Load rider with relations for response
-      const riderWithRelations = await this.riderRepository.findOne({
+      const riderWithRelations = await queryRunner.manager.findOneOrFail(Rider, {
         where: { id: savedRider.id },
         relations: ['user', 'hub'],
       });
 
-      return riderWithRelations!;
+      await queryRunner.commitTransaction();
+      return riderWithRelations;
     } catch (error) {
       // Rollback transaction on any error
       await queryRunner.rollbackTransaction();
@@ -641,16 +643,6 @@ export class RidersService {
       throw new BadRequestException('You can only update your own profile');
     }
 
-    if (
-      dto.optional_phone_number &&
-      dto.guardian_mobile_no &&
-      dto.optional_phone_number !== dto.guardian_mobile_no
-    ) {
-      throw new BadRequestException(
-        'Use either optional_phone_number or guardian_mobile_no with the same value',
-      );
-    }
-
     const user = rider.user;
 
     if (dto.full_name) {
@@ -667,23 +659,6 @@ export class RidersService {
       }
 
       user.phone = dto.phone;
-    }
-
-    if (dto.email && dto.email !== user.email) {
-      const existingEmail = await this.userRepository.findOne({
-        where: { email: dto.email },
-      });
-
-      if (existingEmail && existingEmail.id !== user.id) {
-        throw new ConflictException('Email already registered');
-      }
-
-      user.email = dto.email;
-    }
-
-    const optionalPhone = dto.optional_phone_number ?? dto.guardian_mobile_no;
-    if (optionalPhone) {
-      rider.guardian_mobile_no = optionalPhone;
     }
 
     await this.userRepository.save(user);
@@ -1476,28 +1451,42 @@ export class RidersService {
 
     const { start: todayStart, end: todayEnd } = getDhakaTodayRange();
 
-    // ===== PICKUPS: pickup requests assigned today =====
+    // Open pickup requests can carry over from an earlier day.
     const pendingPickups = await this.pickupRequestRepository.count({
       where: {
         assigned_rider_id: riderId,
         status: PickupRequestStatus.CONFIRMED,
-        rider_assigned_at: Between(todayStart, todayEnd),
+        picked_up_count: 0,
       },
     });
+    const completedPickups = await this.pickupRequestRepository.count({
+      where: [
+        {
+          assigned_rider_id: riderId,
+          status: PickupRequestStatus.CONFIRMED,
+          picked_up_count: MoreThan(0),
+          picked_up_at: Between(todayStart, todayEnd),
+        },
+        {
+          completed_by_rider_id: riderId,
+          status: PickupRequestStatus.PICKED_UP,
+          picked_up_at: Between(todayStart, todayEnd),
+        },
+      ],
+    });
 
-    // ===== DELIVERIES: Pending (ASSIGNED_TO_RIDER) =====
-    // ASSIGNED_TO_RIDER = parcel assigned by hub, ready for rider to deliver
+    // Include all open delivery assignments, including ones carried from earlier days.
     const pendingDeliveries = await this.parcelRepository.count({
       where: {
         assigned_rider_id: riderId,
-        status: ParcelStatus.ASSIGNED_TO_RIDER,
-        assigned_at: Between(todayStart, todayEnd),
+        status: In([ParcelStatus.ASSIGNED_TO_RIDER, ParcelStatus.OUT_FOR_DELIVERY]),
         is_return_parcel: false,
       },
     });
 
     const completedDeliveries = await this.parcelRepository.count({
       where: {
+        is_return_parcel: false,
         rider_action_rider_id: riderId,
         rider_action_at: Between(todayStart, todayEnd),
         rider_action_status: In([
@@ -1512,26 +1501,21 @@ export class RidersService {
       },
     });
 
-    // ===== RETURNS: Pending (RETURNED, DELIVERY_RESCHEDULED) + Completed (RETURNED_TO_HUB, RETURN_TO_MERCHANT) =====
+    // Return handovers stay pending across days. Completed attempts count for today.
     const pendingReturns = await this.parcelRepository.count({
       where: {
         assigned_rider_id: riderId,
         status: ParcelStatus.ASSIGNED_TO_RIDER,
-        assigned_at: Between(todayStart, todayEnd),
         is_return_parcel: true,
       },
     });
 
     const completedReturns = await this.parcelRepository.count({
       where: {
+        is_return_parcel: true,
         rider_action_rider_id: riderId,
         rider_action_at: Between(todayStart, todayEnd),
-        rider_action_status: In([
-          ParcelStatus.RETURNED,
-          ParcelStatus.PAID_RETURN,
-          ParcelStatus.RETURNED_TO_HUB,
-          ParcelStatus.RETURN_TO_MERCHANT,
-        ]),
+        rider_action_status: ParcelStatus.RETURN_TO_MERCHANT,
       },
     });
 
@@ -1541,6 +1525,8 @@ export class RidersService {
       },
       // Pickups section (pickup requests from merchants)
       pending_pickups: pendingPickups,
+      completed_pickups: completedPickups,
+      total_pickups: pendingPickups + completedPickups,
       // Deliveries section (parcels assigned for delivery)
       pending_deliveries: pendingDeliveries,
       completed_deliveries: completedDeliveries,

@@ -11,7 +11,15 @@ GET /hubs/parcels/received?page=1&limit=20&search=&merchantId=
 Authorization: Bearer <hub-manager-token>
 ```
 
-Eligible parcel statuses are `PENDING`, `OUT_FOR_PICKUP`, and `PICKED_UP`.
+The default Hub and Admin receipt queues include `PENDING`, `OUT_FOR_PICKUP`,
+and `PICKED_UP`. Assigning a pickup rider leaves the parcel in the queue.
+Receiving the parcel moves it to `IN_HUB` and removes it from the queue.
+
+Direct Hub/Admin receipt reconciles unfinished pickup requests: already received
+parcels leave the active pickup association and its counts decrease. Completed
+pickup records retain their parcel history. An unfinished request with no
+remaining estimate is cancelled without recording a rider collection. Assignment
+also reconciles earlier direct receipts before sending the task to a rider.
 Search and merchant filters are handled by the backend.
 
 Use `product_weight` as the editable Weight column value. Do not derive weight
@@ -200,6 +208,11 @@ Content-Type: application/json
 
 ### Rider loads and completes pickup work
 
+The Rider dashboard route (`GET /riders/pickups?tab=pending` or
+`?tab=completed`) returns one item per pickup request. Do not aggregate separate
+request IDs into one task card: the detail and completion action address a
+single request.
+
 ```http
 GET /pickup-requests/rider/my-pickups?filter=pending
 Authorization: Bearer <rider-token>
@@ -213,8 +226,22 @@ Content-Type: application/json
 
 ```json
 {
-  "picked_up_count": 5,
-  "parcel_ids": ["parcel-uuid-1", "parcel-uuid-2"],
-  "notes": "Collected from merchant"
+  "picked_up_count": 2,
+  "confirm_on_receipt": true
 }
 ```
+
+For a positive quantity, the response sets `awaiting_receipt: true`. The report
+appears in the Rider's **Pickup → Completed** tab. Hub or Admin selects the
+actual parcels in **Receive Parcel**. When Hub/Admin receives the reported count
+of linked parcels, the task leaves the Rider's **Completed** tab. The remaining
+parcels return to `PENDING` for reassignment. A report of zero reopens the request
+immediately.
+
+Only parcel records linked to the pickup can confirm the report. An estimate
+can include parcels that have not been entered. Such a report stays open until
+enough linked parcel records are received.
+
+Existing clients can still send `parcel_ids` without `confirm_on_receipt`.
+For those requests, the IDs must contain exactly the parcels collected and
+their count must match `picked_up_count`.

@@ -6,6 +6,7 @@ import { PricingConfiguration } from './entities/pricing-configuration.entity';
 import { ReturnChargeConfiguration } from './entities/return-charge-configuration.entity';
 import { PricingDefaultConfiguration } from './entities/pricing-default-configuration.entity';
 import { ReturnChargeDefaultConfiguration } from './entities/return-charge-default-configuration.entity';
+import { Store } from '../stores/entities/store.entity';
 
 @Module({
   imports: [
@@ -14,6 +15,7 @@ import { ReturnChargeDefaultConfiguration } from './entities/return-charge-defau
       ReturnChargeConfiguration,
       PricingDefaultConfiguration,
       ReturnChargeDefaultConfiguration,
+      Store,
     ]),
   ],
   controllers: [PricingController],

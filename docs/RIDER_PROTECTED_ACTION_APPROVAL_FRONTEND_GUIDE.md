@@ -1,26 +1,24 @@
 # Rider Protected Action Approval — Frontend Guide
 
-This flow protects rider amount changes and return-related actions with one
-existing delivery-verification mechanism. The protected parcel action is not
-applied until OTP verification succeeds or a hub manager approves it.
+A Rider records an outcome on their assigned parcel. The parcel changes status
+after direct completion, OTP verification, or Hub/Admin approval. Cash
+confirmation happens separately.
 
 ## Protected and direct actions
 
-OTP or hub approval is required for:
+| Outcome | OTP recipient |
+| --- | --- |
+| Delivered, exact positive COD | Direct |
+| Delivered, changed COD | Merchant |
+| Delivered, zero COD and zero collected | Customer |
+| Exchange, zero COD and zero collected | Customer |
+| Exchange at any other amount | Merchant |
+| Partial Delivery, Paid Return, Return | Merchant |
+| Reschedule | Direct |
 
-- `RETURNED`
-- `PAID_RETURN`
-- `PARTIAL_DELIVERY`
-- `EXCHANGE`
-- any `DELIVERED` action where `collected_amount` differs from the parcel COD
-
-These actions remain direct:
-
-- `DELIVERED` when `collected_amount` exactly matches the parcel COD
-- `DELIVERY_RESCHEDULED`
-
-For a protected action, OTP is sent to the merchant using the existing rule.
-When the parcel's delivery charge is zero, it is sent to the customer instead.
+Expected and actual COD determine the recipient. For Return and Reschedule the
+actual collected amount is zero. Include a reason of 10–500 characters for a
+changed amount or any outcome besides Delivered.
 
 ## 1. Rider initiates the action
 
@@ -50,6 +48,7 @@ Protected response:
   "has_difference": true,
   "difference": -1500,
   "otp_required": true,
+  "action_completed": false,
   "otp_available": true,
   "hub_approval_available": true,
   "otp_sent_to": "MERCHANT",
@@ -58,12 +57,25 @@ Protected response:
 }
 ```
 
-Do not update the parcel status locally from the submitted action. Wait for a
-successful OTP response or approved polling result.
+Use `action_completed` for immediate completion and `otp_required` for the
+verification step. Read `otp_sent_to`, `otp_phone`, and `otp_available` from
+the response. A missing recipient phone, disabled SMS, or failed SMS leaves
+`otp_available: false` with `hub_approval_available: true`. Offer approval
+as an explicit Rider action.
 
-If the selected OTP recipient has no phone number, initiation still succeeds
-with `otp_available: false` and `hub_approval_available: true`. Skip the OTP
-form and show the Request Hub Approval action immediately.
+To reopen an attempt without sending another code:
+
+```http
+GET /delivery-verifications/parcels/:parcelId/active
+Authorization: Bearer <rider-token>
+```
+
+`data` contains `verification_id` and `can_replace` for a current unresolved
+attempt, or `null`. A Rider can use the ID with the detail endpoint below.
+When `can_replace` is true, the same initiate endpoint can submit a corrected
+outcome or amount. The previous verification is retained for history and its
+code is retired. An approval request already under review locks the attempt
+while its COD and recipient still match the current parcel.
 
 ## 2A. Complete with OTP
 
@@ -79,9 +91,12 @@ Content-Type: application/json
 }
 ```
 
-On success, refresh the rider task list and parcel details.
+On success, refresh the rider task list and parcel details. A code expires after
+five minutes and allows three incorrect attempts. To replace a code, use
+`POST /delivery-verifications/:verificationId/resend-otp` after the one-minute
+send cooldown. The saved recipient is retained.
 
-## 2B. Ask the hub to approve instead
+## 2B. Request Hub or Admin approval
 
 Use this when the rider cannot obtain the OTP:
 
@@ -116,10 +131,9 @@ GET /delivery-verifications/:verificationId
 Authorization: Bearer <rider-token>
 ```
 
-Poll every **5 seconds** only while the approval screen is visible. Stop when
-`polling_recommended` becomes `false`, when the user leaves the screen, or after
-two minutes. A manual Refresh/Check Status button should remain available after
-the automatic polling timeout.
+Poll while the verification dialog is open and `polling_recommended` is
+true. Stop when the request is resolved or the dialog closes. Reopening the
+parcel can resume the verification from the active attempt endpoint.
 
 Pending response fields:
 

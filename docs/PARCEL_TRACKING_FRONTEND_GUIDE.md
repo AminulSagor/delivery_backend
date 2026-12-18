@@ -1,5 +1,17 @@
 # Parcel tracking API: complete frontend and integration contract
 
+## Module 11 timeline views
+
+The new Tracking History card uses the following responses. Each timeline contains `parcel_id`, `current_status`, `return_progress`, `related_returns` and chronologically ordered `events`. Rows contain the recorded `occurred_at`, a display title, optional stage and badge, and details allowed for that audience. Legacy rows are flagged with `is_legacy_backfill`. Authorized linked-return events are included in the sequence and identified by `is_return`.
+
+| Audience | Endpoint | Timeline field |
+| --- | --- | --- |
+| Admin and Merchant | `GET /parcels/:id` | `data.parcel.timeline` |
+| Hub | `GET /hubs/dashboard/parcels/:id` | `data.tracking` |
+| Customer | `GET /parcels/tracking/:trackingNumber/timeline` | `data.tracking` |
+
+The Customer response accepts a tracking number or a parcel transaction ID and returns only the public timeline fields. It uses standard event labels and public parcel references. The endpoint returns 404 for an unknown parcel. The original detail endpoint and older fields below remain available for existing consumers. A new public page should use the tracking-only response.
+
 ## Coverage verdict
 
 `GET /parcels/tracking/:trackingNumber` covers every parcel lifecycle state
@@ -605,11 +617,19 @@ remain distinct. Do not infer attempts from only the current rider fields.
 
 The backend atomically:
 
-1. changes the original parcel to `RETURN_TO_MERCHANT`;
-2. creates a linked return parcel with its own tracking number;
-3. writes the cross-link into the original timeline;
-4. starts the return parcel in `IN_HUB`, ready for assignment/transfer;
-5. records all later return events on that return parcel.
+1. Locks the original and checks that it has no linked return.
+2. Creates a linked return parcel with its own tracking number and zero COD,
+   starting in `IN_HUB` at the original parcel's current Hub.
+3. Records the link in the original timeline and preserves the original
+   delivery outcome, including `DELIVERED`.
+4. Records subsequent transfer, receipt, assignment and handover on the
+   linked parcel.
+
+Unprocessed includes cleared delivered, exchange, partial and return outcomes
+without a linked return. Processed uses the link and scopes Hub views to the
+return parcel's current Hub. Use `original_status` for the original outcome and
+`return_parcel.status` for the return journey. Any assignment or label action
+from Processed uses `return_parcel.id`.
 
 Use `is_journey_complete`, not only `is_terminal`, for the final customer-facing
 completion badge.
@@ -626,9 +646,11 @@ Legacy events have `is_legacy_backfill: true`. Repeated actions that happened
 before the ledger existed cannot be reconstructed if the old parcel row had
 already overwritten them.
 
-For partial pickup completion, modern clients should send exact `parcel_ids` to
-`PATCH /pickup-requests/:id/rider/complete`. The older count-only request remains
-supported, but a count alone cannot identify which individual parcels moved.
+For partial pickup completion, send both `picked_up_count` and the exact matching
+`parcel_ids` to `PATCH /pickup-requests/:id/rider/complete`. The server moves
+those parcels to `PICKED_UP`, returns uncollected parcels to `PENDING`, and
+releases the remaining request for reassignment. A zero count releases the full
+request for reassignment without creating an empty completed record.
 
 ## Frontend implementation rules
 
@@ -683,3 +705,19 @@ event counters, aliases, and end-to-end completion flag are additive.
 - `src/parcels/services/parcel-tracking.service.ts`: event loading, linked returns, and legacy fallback.
 - `src/common/interfaces/responses.interface.ts`: wire-response mapper.
 - `src/parcels/parcel-tracking.spec.ts`: lifecycle contract tests.
+
+## Merchant invoice eligibility after a return
+
+`GET /merchant-invoices/merchant-eligibility-list`, `GET /merchant-invoices/eligible-parcels`, and `POST /merchant-invoices` apply the same readiness rules. An original Delivered parcel enters after Hub Cash Collection. Return, Paid Return, Partial Delivery and Exchange enter after Cash Collection and linked return creation. A linked return enters independently after Rider handover. The eligible-parcel response supplies `merchant_order_id` and `is_return_parcel` to identify the two rows.
+
+Each eligible parcel includes `received_at` and `updated_at` as ISO date-time strings or `null`. The received date uses the parcel's hub receipt timestamp, with its destination hub receipt as a fallback. The updated date reflects the parcel record's latest update.
+
+`GET /merchant-invoices` includes `created_at` as an ISO timestamp and `status` as `UNPAID`, `PROCESSING`, or `PAID` on each invoice row. The `invoice_status` query parameter filters that same stored status.
+
+`GET /merchant-invoices/payment-history` accepts `invoiceId` as an invoice number or UUID, with optional `parcelId`, `customerPhone`, and `status` filters. Merchant requests use the authenticated profile and return one `payment_history` row per matching parcel. The `pagination` object describes parcel rows. `payments` and `payments_pagination` provide the invoice-level entries and their pagination.
+
+## Return Hub assignment
+
+Hub Processed sends selected linked return UUIDs to `PATCH /hubs/parcels/bulk-transfer`. The **Return Hub Assign** tab reads `GET /hubs/parcels/outgoing?returnOnly=true` for active linked return transfers sent by the authenticated Hub. **Hub Return Receive** reads `GET /hubs/parcels/incoming?returnOnly=true` for active linked returns whose destination is the authenticated Hub. Receipt uses `PATCH /hubs/parcels/bulk-accept` and moves the linked parcel into that Hub's **Processed → Return to Merchant** list.
+
+The regular **Hub Transfer → Assigned Parcel List** requests `GET /hubs/parcels/outgoing?returnOnly=false`. The outgoing endpoint filters rows before counting and paginating. Omitting the filter keeps the existing combined response for other callers.

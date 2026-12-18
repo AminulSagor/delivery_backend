@@ -1,8 +1,12 @@
-import { IsOptional, IsEnum, IsUUID } from 'class-validator';
+import { IsOptional, IsEnum, IsIn, IsUUID } from 'class-validator';
 import { ParcelQueryDto } from '../../parcels/dto/parcel-query.dto';
 import { CodStatus } from '../../parcels/entities/parcel.entity';
 
 export class HubParcelQueryDto extends ParcelQueryDto {
+  @IsOptional()
+  @IsIn(['true', 'false'])
+  confirmable_only?: string;
+
   @IsOptional()
   @IsUUID('4', { message: 'Invalid rider ID' })
   rider_id?: string;
@@ -14,4 +18,10 @@ export class HubParcelQueryDto extends ParcelQueryDto {
   @IsOptional()
   @IsEnum(CodStatus, { message: 'Invalid COD status' })
   codStatus?: CodStatus;
+}
+
+export class HubTransferParcelQueryDto extends HubParcelQueryDto {
+  @IsOptional()
+  @IsIn(['true', 'false'])
+  returnOnly?: string;
 }

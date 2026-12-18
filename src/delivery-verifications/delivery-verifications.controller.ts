@@ -193,6 +193,18 @@ export class DeliveryVerificationsController {
     );
   }
 
+  @Get('parcels/:parcelId/active')
+  @Roles(UserRole.RIDER)
+  async getActiveAttempt(
+    @Param('parcelId', ParseUUIDPipe) parcelId: string,
+    @CurrentUser() user: any,
+  ) {
+    return this.deliveryVerificationsService.getActiveAttempt(
+      parcelId,
+      user.riderId,
+    );
+  }
+
   /**
    * Hub Manager: approve OTP bypass request and complete delivery.
    * PATCH /delivery-verifications/:id/hub-approval/approve

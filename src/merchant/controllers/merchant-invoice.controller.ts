@@ -31,6 +31,8 @@ import { RolesGuard } from '../../common/guards/roles.guard';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { UserRole } from '../../common/enums/user-role.enum';
 import { InvoicePdfService } from '../services/invoice-pdf.service';
+import { InvoiceStatus } from '../entities/merchant-invoice.entity';
+import { ParcelStatus } from '../../parcels/entities/parcel.entity';
 
 @Controller('merchant-invoices')
 @UseGuards(JwtAuthGuard, RolesGuard)
@@ -124,6 +126,31 @@ export class MerchantInvoiceController {
       },
       message: 'Unpaid parcels list retrieved successfully',
     };
+  }
+
+  // Register the export before the generic invoice/parcel route below.
+  @Get(':id/export')
+  @Roles(UserRole.ADMIN)
+  @HttpCode(HttpStatus.OK)
+  async exportInvoiceParcels(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Res() res: Response,
+  ) {
+    const { buffer, invoiceNo } =
+      await this.merchantInvoiceService.exportInvoiceParcels(id);
+    const safeInvoiceNo = (invoiceNo || id).replace(/[^a-zA-Z0-9_-]/g, '-');
+
+    res.setHeader(
+      'Content-Type',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    );
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="meghswar-invoice-${safeInvoiceNo}.xlsx"`,
+    );
+    res.setHeader('Content-Length', buffer.length);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.send(buffer);
   }
 
   /**
@@ -269,35 +296,93 @@ export class MerchantInvoiceController {
   @Roles(UserRole.MERCHANT, UserRole.ADMIN)
   @HttpCode(HttpStatus.OK)
   async getMerchantPaymentHistory(
-    @Query('merchant_id') merchantId: string,
     @Query() query: PaymentHistoryQueryDto,
     @Req() req: any,
   ) {
-    // If merchant role, use their own ID
-    const targetMerchantId =
-      req.user.role === UserRole.MERCHANT ? req.user.userId : merchantId;
+    const isMerchant = req.user.role === UserRole.MERCHANT;
+    const merchantId = isMerchant ? req.user.merchantId : query.merchant_id;
 
-    if (!targetMerchantId) {
+    if (!merchantId) {
+      if (isMerchant) {
+        throw new ForbiddenException('Merchant profile is required to view payment history');
+      }
       return {
         success: false,
         message: 'Merchant ID is required',
       };
     }
 
-    const history = await this.merchantInvoiceService.getMerchantPaymentHistory(
-      targetMerchantId,
-      {
-        page: query.page ? parseInt(query.page, 10) : 1,
-        limit: query.limit ? parseInt(query.limit, 10) : 10,
-        from_date: query.from_date,
-        to_date: query.to_date,
-        status: query.status,
+    const { page = 1, limit = 10, from_date, to_date } = query;
+    const invoiceId = query.invoiceId?.trim();
+    const parcelId = query.parcelId?.trim();
+    const customerPhone = query.customerPhone?.trim();
+    const invoiceStatus = Object.values(InvoiceStatus).find((status) => status === query.status);
+    const orderStatus = Object.values(ParcelStatus).find((status) => status === query.status);
+    const [history, orderwise] = await Promise.all([
+      this.merchantInvoiceService.getMerchantPaymentHistory(merchantId, {
+        page, limit, from_date, to_date, invoiceId, status: invoiceStatus,
+      }),
+      isMerchant || invoiceId || parcelId || customerPhone || orderStatus
+        ? this.merchantInvoiceService.getAllInvoiceDetails({
+            merchant_id: merchantId,
+            invoiceId,
+            parcelId,
+            customerPhone,
+            invoice_status: invoiceStatus,
+            order_status: orderStatus,
+            from_date,
+            to_date,
+            dateField: 'invoice',
+            page,
+            limit,
+          })
+        : null,
+    ]);
+
+    const data = orderwise ? {
+      ...history,
+      payment_history: orderwise.invoice_details.map(({ invoice, parcel, customer, store, financial }) => {
+        const deliveryCharge = financial.delivery_charge_applicable ? financial.delivery_fee : 0;
+        const codCharge = financial.delivery_charge_applicable ? financial.cod_fee : 0;
+        const weightCharge = financial.delivery_charge_applicable ? financial.weight_charge : 0;
+        const deliveryTotal = financial.delivery_charge_applicable ? financial.total_fee : 0;
+        const totalCharges = deliveryTotal + financial.return_charge;
+        return {
+          invoice_id: invoice.id,
+          invoice_no: invoice.invoice_no,
+          invoice_date: invoice.invoice_date,
+          invoice_status: invoice.status,
+          parcel_id: parcel.parcel_tx_id || parcel.tracking_number || parcel.parcel_id,
+          order_status: parcel.order_status,
+          invoice_type: parcel.invoice_type,
+          customer_name: customer.name,
+          customer_phone: customer.phone,
+          store_name: store.store_name,
+          payable_amount: financial.collected_amount - totalCharges,
+          financial_breakdown: {
+            collectable_amount: financial.collectable_amount,
+            collected_amount: financial.collected_amount,
+            charges: {
+              delivery_charge: deliveryCharge,
+              cod_charge: codCharge,
+              weight_charge: weightCharge,
+              return_charge: financial.return_charge,
+              discount: Math.max(0, Math.round((deliveryCharge + codCharge + weightCharge - deliveryTotal) * 100) / 100),
+              total_charges: totalCharges,
+            },
+          },
+        };
+      }),
+      payments_pagination: history.pagination,
+      pagination: {
+        ...this.buildPagination(orderwise.total, page, limit),
+        total_pages: Math.ceil(orderwise.total / limit),
       },
-    );
+    } : history;
 
     return {
       success: true,
-      data: history,
+      data,
       message: 'Merchant payment history retrieved successfully',
     };
   }
@@ -403,7 +488,7 @@ export class MerchantInvoiceController {
   ) {
     // If merchant role, use their own ID
     const targetMerchantId =
-      req.user.role === UserRole.MERCHANT ? req.user.userId : query.merchant_id;
+      req.user.role === UserRole.MERCHANT ? req.user.merchantId : query.merchant_id;
 
     if (!targetMerchantId) {
       return {
@@ -437,7 +522,7 @@ export class MerchantInvoiceController {
   ) {
     // If merchant role, use their own ID
     const targetMerchantId =
-      req.user.role === UserRole.MERCHANT ? req.user.userId : merchantId;
+      req.user.role === UserRole.MERCHANT ? req.user.merchantId : merchantId;
 
     if (!targetMerchantId) {
       return {
@@ -453,6 +538,12 @@ export class MerchantInvoiceController {
     const parcelBreakdowns = parcels.map((parcel) => {
       const breakdown =
         this.invoiceCalculationService.calculateParcelBreakdown(parcel);
+      const delivery = breakdown.delivery_charge_applicable;
+      const deliveryCharge = delivery ? Number(parcel.delivery_charge) || 0 : 0;
+      const codCharge = delivery ? Number(parcel.cod_charge) || 0 : 0;
+      const weightCharge = delivery ? Number(parcel.weight_charge) || 0 : 0;
+      const deliveryTotal = delivery ? breakdown.delivery_charge : 0;
+      const returnCharge = breakdown.return_charge_applicable ? breakdown.return_charge : 0;
       return {
         ...breakdown,
         merchant_name: parcel.merchant?.user?.full_name || 'N/A',
@@ -462,14 +553,16 @@ export class MerchantInvoiceController {
         customer_address: parcel.customer_address,
         special_instructions: parcel.special_instructions,
         hub_name: parcel.currentHub?.branch_name || 'N/A',
+        received_at:
+          parcel.received_at ?? parcel.received_at_destination_hub ?? null,
+        updated_at: parcel.updated_at ?? null,
         delivery_charge_breakdown: {
-          delivery_charge: Number(parcel.total_charge) || 0,
-          return_charge: Number(parcel.return_charge) || 0,
-          cod_charge: Number(parcel.cod_charge) || 0,
-          total_charges:
-            (Number(parcel.total_charge) || 0) +
-            (Number(parcel.return_charge) || 0) +
-            (Number(parcel.cod_charge) || 0),
+          delivery_charge: deliveryCharge,
+          return_charge: returnCharge,
+          cod_charge: codCharge,
+          weight_charge: weightCharge,
+          discount: Math.max(0, Math.round((deliveryCharge + codCharge + weightCharge - deliveryTotal) * 100) / 100),
+          total_charges: deliveryTotal + returnCharge,
         },
       };
     });
@@ -529,11 +622,6 @@ export class MerchantInvoiceController {
   @Roles(UserRole.MERCHANT, UserRole.ADMIN)
   @HttpCode(HttpStatus.OK)
   async getInvoices(@Query() query: InvoiceQueryDto, @Req() req: any) {
-    // If merchant role, filter by their own ID
-    if (req.user.role === UserRole.MERCHANT) {
-      query.merchant_id = req.user.userId;
-    }
-
     if (this.shouldUseMerchantMockData(req)) {
       const data = this.buildMockInvoiceList(query, req.user.userId);
       return {
@@ -541,6 +629,13 @@ export class MerchantInvoiceController {
         data,
         message: 'Invoices retrieved successfully',
       };
+    }
+
+    if (req.user.role === UserRole.MERCHANT) {
+      if (!req.user.merchantId) {
+        throw new ForbiddenException('Merchant profile is required to view invoices');
+      }
+      query = { ...query, merchant_id: req.user.merchantId };
     }
 
     const { invoices, total } =
@@ -804,7 +899,7 @@ export class MerchantInvoiceController {
 
     if (
       req.user.role === UserRole.MERCHANT &&
-      details.merchant.id !== req.user.userId
+      details.merchant.id !== req.user.merchantId
     ) {
       throw new ForbiddenException('Unauthorized access to this invoice');
     }
@@ -970,7 +1065,7 @@ export class MerchantInvoiceController {
     const total = filtered.length;
     const paged = filtered
       .slice((page - 1) * limit, page * limit)
-      .map(({ invoice_status, created_at, ...rest }) => rest);
+      .map(({ invoice_status, ...invoice }) => ({ ...invoice, status: invoice_status }));
 
     return {
       invoices: paged,

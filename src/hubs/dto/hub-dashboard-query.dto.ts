@@ -1,6 +1,9 @@
 import { IsEnum, IsOptional, Matches } from 'class-validator';
 import { PaginationDto } from '../../common/dto/pagination.dto';
 import { ParcelStatus } from '../../parcels/entities/parcel.entity';
+import { RiderDashboardStatus as HubDashboardRiderStatus } from '../../riders/rider-dashboard-status';
+
+export { HubDashboardRiderStatus };
 
 const DATE_ONLY_PATTERN = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
 
@@ -8,13 +11,6 @@ export enum HubDashboardFlowRange {
   TODAY = 'today',
   LAST_7_DAYS = 'last_7_days',
   LAST_30_DAYS = 'last_30_days',
-}
-
-export enum HubDashboardRiderStatus {
-  ALL = 'all',
-  ON_DUTY = 'on_duty',
-  BREAK = 'break',
-  LEAVE = 'leave',
 }
 
 export class HubDashboardDateQueryDto {

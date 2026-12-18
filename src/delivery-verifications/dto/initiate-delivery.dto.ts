@@ -7,7 +7,7 @@ import {
   MinLength,
   MaxLength,
 } from 'class-validator';
-import { Type } from 'class-transformer';
+import { Transform } from 'class-transformer';
 import {
   ParcelStatus,
   RIDER_DELIVERY_STATUSES,
@@ -17,7 +17,7 @@ import {
  * DTO for initiating delivery status update
  *
  * Rider selects a status and provides collected amount.
- * For certain statuses (Delivery Rescheduled, Return, Paid Return), reason is always required.
+ * A reason is required for changed amounts and every outcome except an unchanged delivery.
  */
 export class InitiateDeliveryDto {
   /**
@@ -35,14 +35,22 @@ export class InitiateDeliveryDto {
    */
   @IsNumber({}, { message: 'Collected amount must be a number' })
   @Min(0, { message: 'Collected amount cannot be negative' })
-  @Type(() => Number)
+  @Transform(
+    ({ obj, key }) => {
+      const input: unknown = obj[key];
+      if (typeof input === 'number') return input;
+      if (typeof input === 'string' && input.trim()) return Number(input);
+      return Number.NaN;
+    },
+    { toClassOnly: true },
+  )
   collected_amount: number;
 
   /**
    * Reason for the delivery outcome
    * Required when:
    * - Collected amount differs from expected amount
-   * - Status is DELIVERY_RESCHEDULED, PAID_RETURN, or RETURNED
+   * - Any outcome other than DELIVERED
    */
   @IsOptional()
   @IsString()

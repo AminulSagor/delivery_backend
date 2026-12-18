@@ -30,6 +30,7 @@ import { AdminParcelQueryDto } from './dto/admin-parcel-query.dto';
 import { toParcelListItem } from '../common/interfaces/responses.interface';
 import { MerchantService } from '../merchant/merchant.service';
 import { PayoutMethodType } from '../common/enums/payout-method-type.enum';
+import { PARCEL_RECEIPT_STATUSES } from '../parcels/parcel-receipt-statuses';
 import { ParcelsService } from '../parcels/parcels.service';
 import { AdminCreateParcelDto } from '../parcels/dto/admin-create-parcel.dto';
 import { PaginatedResponse } from '../common/dto/pagination.dto';
@@ -195,7 +196,7 @@ export class AdminService {
 
   /**
    * Admin: Get parcels eligible for receive across all hubs.
-   * Eligible statuses: PENDING, PICKED_UP
+   * Eligible statuses: PENDING, OUT_FOR_PICKUP, PICKED_UP.
    */
   async getParcelsForReceipt(
     query: AdminParcelQueryDto,
@@ -237,7 +238,7 @@ export class AdminService {
       .leftJoinAndSelect('parcel.destinationHub', 'destinationHub')
       .leftJoinAndSelect('parcel.thirdPartyProvider', 'thirdPartyProvider')
       .where('parcel.status IN (:...eligibleStatuses)', {
-        eligibleStatuses: [ParcelStatus.PENDING, ParcelStatus.PICKED_UP],
+        eligibleStatuses: PARCEL_RECEIPT_STATUSES,
       });
 
     if (hubId) {

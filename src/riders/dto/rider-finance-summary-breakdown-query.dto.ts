@@ -4,6 +4,8 @@ import {
   IsEnum,
   IsInt,
   IsOptional,
+  IsString,
+  MaxLength,
   Max,
   Min,
 } from 'class-validator';
@@ -33,6 +35,11 @@ export class RiderFinanceSummaryBreakdownQueryDto {
   @IsOptional()
   @IsDateString({}, { message: 'endDate must be a valid ISO date string' })
   endDate?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  search?: string;
 
   @IsOptional()
   @Type(() => Number)

@@ -976,12 +976,15 @@ export function toParcelDetail(parcel: any): any {
     ? parcel.returnParcels
     : [];
   const latestLinkedReturn = linkedReturns.at(-1) || null;
+  const isReturnHandover = (status: ParcelStatus) =>
+    status === ParcelStatus.RETURN_TO_MERCHANT ||
+    successfulStatuses.includes(status);
   const isReturnCompleted =
     isReturnJourney &&
     (latestLinkedReturn
-      ? successfulStatuses.includes(latestLinkedReturn.status)
+      ? isReturnHandover(latestLinkedReturn.status)
       : !!parcel.is_return_parcel &&
-        successfulStatuses.includes(parcel.status));
+        isReturnHandover(parcel.status));
   const latestEvent = trackingEvents[0] || null;
   const isJourneyComplete = isReturnJourney ? isReturnCompleted : isTerminal;
 
@@ -1058,7 +1061,7 @@ export function toParcelDetail(parcel: any): any {
       is_terminal: isTerminal,
       is_journey_complete: isJourneyComplete,
       is_successful_delivery:
-        !isReturnJourney && successfulStatuses.includes(parcel.status),
+        !parcel.is_return_parcel && successfulStatuses.includes(parcel.status),
       is_return_completed: isReturnCompleted,
       event_count: eventCount,
       last_event_at: latestEvent?.timestamp || null,

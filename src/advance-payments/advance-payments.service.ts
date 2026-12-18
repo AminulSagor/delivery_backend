@@ -358,11 +358,24 @@ export class AdvancePaymentsService {
       queryBuilder.andWhere('ap.status = :status', { status });
     }
 
-    // 3. Search (Invoice ID)
-    if (search) {
+    // 3. Search before pagination. Merchant users retain invoice ID search.
+    const adminSearch = search?.trim();
+    if (currentUserMerchantId && search) {
       queryBuilder.andWhere('ap.invoice_id ILIKE :search', {
         search: `%${search}%`,
       });
+    } else if (adminSearch) {
+      const storeMatch = queryBuilder
+        .subQuery()
+        .select('1')
+        .from(Store, 'search_store')
+        .where('search_store.merchant_id = ap.merchant_id')
+        .andWhere('search_store.business_name ILIKE :search')
+        .getQuery();
+      queryBuilder.andWhere(
+        `(ap.invoice_id ILIKE :search OR user.full_name ILIKE :search OR user.phone ILIKE :search OR EXISTS ${storeMatch})`,
+        { search: `%${adminSearch.replace(/[\\%_]/g, '\\$&')}%` },
+      );
     }
 
     // 4. Date Range

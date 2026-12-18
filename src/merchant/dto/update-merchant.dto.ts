@@ -72,6 +72,24 @@ export class UpdateMerchantDto {
   // === Merchant basic fields ===
   @IsString()
   @IsOptional()
+  @MinLength(2)
+  @MaxLength(255)
+  full_name?: string;
+
+  @IsString()
+  @IsOptional()
+  @Matches(/^01[3-9]\d{8}$/, {
+    message: 'Phone number must be valid BD format (01XXXXXXXXX)',
+  })
+  phone?: string;
+
+  @IsEmail()
+  @IsOptional()
+  @MaxLength(255)
+  email?: string;
+
+  @IsString()
+  @IsOptional()
   fullAddress?: string;
 
   @IsString()
