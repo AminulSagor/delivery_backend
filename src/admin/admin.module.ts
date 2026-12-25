@@ -25,8 +25,7 @@ import { AdminAccountsService } from './services/admin-accounts.service';
 import { SmsPreferencesService } from './services/sms-preferences.service';
 import { MerchantModule } from '../merchant/merchant.module';
 import { ParcelsModule } from '../parcels/parcels.module';
-import { MerchantFinance } from '../merchant-finance/entities/merchant-finance.entity';
-import { MerchantFinanceTransaction } from '../merchant-finance/entities/merchant-finance-transaction.entity';
+import { MerchantFinanceModule } from '../merchant-finance/merchant-finance.module';
 import { SmsPreference } from './entities/sms-preference.entity';
 import { SalaryModule } from '../salary/salary.module';
 import { PayoutHistoryController } from '../salary/payout-history.controller';
@@ -52,14 +51,13 @@ import { HubsModule } from '../hubs/hubs.module';
       AdminFinance,
       AdminAccount,
       AdminAccountStatement,
-      MerchantFinance,
-      MerchantFinanceTransaction,
       SmsPreference,
       Rider,
       MerchantInvoice,
     ]),
     UsersModule,
     forwardRef(() => MerchantModule),
+    MerchantFinanceModule,
     ParcelsModule,
     SalaryModule,
     NotificationsModule,

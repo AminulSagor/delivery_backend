@@ -2,6 +2,7 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ForbiddenException,
   Logger,
   Inject,
   forwardRef,
@@ -48,7 +49,11 @@ export class MerchantInvoiceService {
     private merchantFinanceService: MerchantFinanceService,
   ) {}
 
-  private invoiceEligibleParcels(repository = this.parcelRepository) {
+  /**
+   * Parcels ready to be invoiced: cash confirmed by the hub, processed, and not
+   * yet on an invoice. The admin clearance list uses the same rule.
+   */
+  invoiceEligibleParcels(repository = this.parcelRepository) {
     const query = repository.createQueryBuilder('parcel');
     const linkedReturn = query.subQuery()
       .select('1')
@@ -1559,15 +1564,26 @@ export class MerchantInvoiceService {
     return invoice;
   }
 
+  /**
+   * Export the parcels on an invoice to Excel. When ownerMerchantId is given
+   * (even as null), the invoice must belong to that merchant.
+   */
   async exportInvoiceParcels(
     id: string,
+    ownerMerchantId?: string | null,
   ): Promise<{ buffer: Buffer; invoiceNo: string }> {
     const invoice = await this.merchantInvoiceRepository.findOne({
       where: { id },
-      select: { id: true, invoice_no: true },
+      select: { id: true, invoice_no: true, merchant_id: true },
     });
     if (!invoice) {
       throw new NotFoundException('Invoice not found');
+    }
+    if (
+      ownerMerchantId !== undefined &&
+      invoice.merchant_id !== ownerMerchantId
+    ) {
+      throw new ForbiddenException('Unauthorized access to this invoice');
     }
 
     const parcels = await this.parcelRepository.find({

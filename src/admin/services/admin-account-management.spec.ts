@@ -98,8 +98,6 @@ describe('Admin account management API', () => {
       } as unknown as Repository<AdminAccountStatement>,
       {} as never,
       {} as never,
-      {} as never,
-      {} as never,
       {
         createQueryRunner: () => ({
           connect: jest.fn(),
@@ -115,6 +113,7 @@ describe('Admin account management API', () => {
           },
         }),
       } as unknown as DataSource,
+      {} as never,
     );
     const module = await Test.createTestingModule({
       controllers: [AdminAccountsController],

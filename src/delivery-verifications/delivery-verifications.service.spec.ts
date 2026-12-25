@@ -474,6 +474,11 @@ describe('DeliveryVerificationsService - Hub Approval Flow', () => {
       otp_bypass_request_status: 'PENDING',
       otp_bypass_request_reason: 'OTP not received',
       otp_bypass_requested_at: new Date('2026-04-04T10:00:00.000Z'),
+      parcel: {
+        ...buildVerification().parcel,
+        parcel_tx_id: 'MP040426AB12',
+        merchant_order_id: 'ORDER-1001',
+      },
     };
 
     const qb = {
@@ -495,6 +500,10 @@ describe('DeliveryVerificationsService - Hub Approval Flow', () => {
     expect(result.total).toBe(1);
     expect(result.data[0].verification_id).toBe('verification-1');
     expect(result.data[0].request_reason).toBe('OTP not received');
+    expect(result.data[0]).toMatchObject({
+      parcel_tx_id: 'MP040426AB12',
+      merchant_order_id: 'ORDER-1001',
+    });
   });
 
   it('should allow admin to approve request across hubs', async () => {

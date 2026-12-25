@@ -6,11 +6,15 @@ import {
   ForbiddenException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, DataSource, In, Between, ILike } from 'typeorm';
+import { Repository, DataSource, In, Between, ILike, IsNull, Not } from 'typeorm';
 import { MerchantFinance } from './entities/merchant-finance.entity';
 import { MerchantFinanceTransaction } from './entities/merchant-finance-transaction.entity';
 import { User } from '../users/entities/user.entity';
 import { Merchant } from '../merchant/entities/merchant.entity';
+import {
+  InvoiceStatus,
+  MerchantInvoice,
+} from '../merchant/entities/merchant-invoice.entity';
 import { Parcel, ParcelStatus } from '../parcels/entities/parcel.entity';
 import {
   FinanceTransactionType,
@@ -45,13 +49,23 @@ import {
 @Injectable()
 export class MerchantFinanceService {
   private readonly logger = new Logger(MerchantFinanceService.name);
-  private readonly earningsReferenceTypes: FinanceReferenceType[] = [
-    FinanceReferenceType.PARCEL_DELIVERED,
-    FinanceReferenceType.PARCEL_PARTIAL_DELIVERY,
-    FinanceReferenceType.PARCEL_EXCHANGE,
-    FinanceReferenceType.PARCEL_PAID_RETURN,
-    FinanceReferenceType.RETURN_CHARGE,
+  private readonly completedParcelStatuses: ParcelStatus[] = [
+    ParcelStatus.DELIVERED,
+    ParcelStatus.PARTIAL_DELIVERY,
+    ParcelStatus.EXCHANGE,
+    ParcelStatus.PAID_RETURN,
+    ParcelStatus.RETURNED,
+    ParcelStatus.RETURNED_TO_HUB,
+    ParcelStatus.RETURN_TO_MERCHANT,
   ];
+  // Same formula as the payable amount on merchant invoices.
+  private readonly parcelPayableSql = `(
+    COALESCE(parcel.cod_collected_amount, 0)
+    - CASE WHEN parcel.delivery_charge_applicable THEN COALESCE(parcel.total_charge, 0) ELSE 0 END
+    - CASE WHEN parcel.return_charge_applicable THEN COALESCE(parcel.return_charge, 0) ELSE 0 END
+  )`;
+  private readonly parcelEarnedAtSql =
+    'COALESCE(parcel.delivered_at, parcel.updated_at)';
 
   constructor(
     @InjectRepository(MerchantFinance)
@@ -64,6 +78,8 @@ export class MerchantFinanceService {
     private merchantRepository: Repository<Merchant>,
     @InjectRepository(Parcel)
     private parcelRepository: Repository<Parcel>,
+    @InjectRepository(MerchantInvoice)
+    private invoiceRepository: Repository<MerchantInvoice>,
     private dataSource: DataSource,
   ) {}
 
@@ -104,17 +120,53 @@ export class MerchantFinanceService {
   }
 
   /**
-   * Get the balance that a merchant can currently withdraw.
-   * Held funds are not available and a negative result is exposed as zero.
+   * Get the balance that a merchant can currently withdraw: parcel money the hub
+   * has collected but not invoiced, plus the ledger balance (advance payments and
+   * admin adjustments), minus held funds. A negative result is exposed as zero.
    */
   async getAvailableBalance(merchantId: string): Promise<number> {
     const finance = await this.getOrCreateFinance(merchantId);
+    const merchantProfileId = await this.getMerchantProfileId(merchantId);
+    const collected = merchantProfileId
+      ? await this.completedParcelsQuery(merchantProfileId)
+          .select(`COALESCE(SUM(${this.parcelPayableSql}), 0)`, 'total')
+          .andWhere('parcel.cod_cleared_at IS NOT NULL')
+          .andWhere('parcel.invoice_id IS NULL')
+          .andWhere('parcel.paid_to_merchant = false')
+          .getRawOne<{ total: string }>()
+      : null;
     const availableBalance = Math.max(
       0,
-      Number(finance.current_balance) - Number(finance.hold_amount),
+      Number(collected?.total || 0) +
+        Number(finance.current_balance) -
+        Number(finance.hold_amount),
     );
 
     return this.roundMoney(availableBalance);
+  }
+
+  /**
+   * Unpaid parcel money owed to all merchants: the sum of every merchant's
+   * "pending payment" on their financial statement.
+   */
+  async getTotalPendingPayment(): Promise<number> {
+    const row = await this.completedParcelsQuery()
+      .select(`COALESCE(SUM(${this.parcelPayableSql}), 0)`, 'total')
+      .andWhere('parcel.merchant_id IS NOT NULL')
+      .andWhere('parcel.paid_to_merchant = false')
+      .getRawOne<{ total: string }>();
+    return this.roundMoney(Number(row?.total || 0));
+  }
+
+  /** Total of the merchant invoices paid within the given period. */
+  async getTotalPaidToMerchants(start: Date, end: Date): Promise<number> {
+    const row = await this.invoiceRepository
+      .createQueryBuilder('invoice')
+      .select('COALESCE(SUM(invoice.payable_amount), 0)', 'total')
+      .where('invoice.invoice_status = :status', { status: InvoiceStatus.PAID })
+      .andWhere('invoice.paid_at BETWEEN :start AND :end', { start, end })
+      .getRawOne<{ total: string }>();
+    return this.roundMoney(Number(row?.total || 0));
   }
 
   /**
@@ -153,10 +205,7 @@ export class MerchantFinanceService {
         invoiced_balance: Number(finance.invoiced_balance),
         processing_balance: Number(finance.processing_balance),
         hold_amount: Number(finance.hold_amount),
-        available_for_withdrawal: Math.max(
-          0,
-          Number(finance.current_balance) - Number(finance.hold_amount),
-        ),
+        available_for_withdrawal: await this.getAvailableBalance(merchantId),
       },
       lifetime_stats: {
         total_earned: Number(finance.total_earned),
@@ -188,7 +237,6 @@ export class MerchantFinanceService {
   async getMerchantFinancialStatement(
     merchantId: string,
   ): Promise<MerchantFinancialStatement> {
-    const finance = await this.getOrCreateFinance(merchantId);
     const now = new Date();
     const monthStart = new Date(
       Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1),
@@ -197,66 +245,66 @@ export class MerchantFinanceService {
       Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1),
     );
 
-    const monthlyEarningRaw = await this.transactionRepository
-      .createQueryBuilder('txn')
-      .select(
-        `COALESCE(SUM(CASE
-          WHEN txn.transaction_type = :creditType THEN txn.amount
-          WHEN txn.transaction_type = :debitType THEN -txn.amount
-          ELSE 0
-        END), 0)`,
-        'earnings',
-      )
-      .where('txn.merchant_id = :merchantId', { merchantId })
-      .andWhere('txn.reference_type IN (:...referenceTypes)', {
-        referenceTypes: this.earningsReferenceTypes,
-      })
-      .andWhere('txn.created_at >= :monthStart', { monthStart })
-      .andWhere('txn.created_at < :monthEnd', { monthEnd })
-      .setParameters({
-        creditType: FinanceTransactionType.CREDIT,
-        debitType: FinanceTransactionType.DEBIT,
-      })
-      .getRawOne<{ earnings: string | null }>();
+    // Parcels and invoices store the merchant profile ID, while finance records
+    // are keyed by user ID. Totals come from the parcels, so each parcel counts
+    // exactly once and later corrections are always reflected.
+    const merchantProfileId = await this.getMerchantProfileId(merchantId);
+    const earnings = merchantProfileId
+      ? await this.completedParcelsQuery(merchantProfileId)
+          .select(`COALESCE(SUM(${this.parcelPayableSql}), 0)`, 'lifetime')
+          .addSelect(
+            `COALESCE(SUM(${this.parcelPayableSql}) FILTER (WHERE parcel.paid_to_merchant = false), 0)`,
+            'pending',
+          )
+          .addSelect(
+            `COALESCE(SUM(${this.parcelPayableSql}) FILTER (
+              WHERE ${this.parcelEarnedAtSql} >= :monthStart
+                AND ${this.parcelEarnedAtSql} < :monthEnd
+            ), 0)`,
+            'this_month',
+          )
+          .setParameters({ monthStart, monthEnd })
+          .getRawOne<{
+            lifetime: string;
+            pending: string;
+            this_month: string;
+          }>()
+      : null;
 
-    const lastPayout = await this.transactionRepository.findOne({
-      where: {
-        merchant_id: merchantId,
-        reference_type: FinanceReferenceType.INVOICE_PAID,
-      },
-      order: { created_at: 'DESC' },
-    });
+    const lastPayout = merchantProfileId
+      ? await this.invoiceRepository.findOne({
+          where: {
+            merchant_id: merchantProfileId,
+            invoice_status: InvoiceStatus.PAID,
+            paid_at: Not(IsNull()),
+          },
+          order: { paid_at: 'DESC' },
+        })
+      : null;
 
-    const availableBalance = Math.max(
-      0,
-      Number(finance.current_balance) - Number(finance.hold_amount),
-    );
-    const pendingPayments =
-      Number(finance.pending_balance) +
-      Number(finance.invoiced_balance) +
-      Number(finance.processing_balance);
+    const availableBalance = await this.getAvailableBalance(merchantId);
     const currentMonth = this.formatMonthName(monthStart);
 
     return {
       merchant_available_balance: {
-        total: this.roundMoney(availableBalance),
+        total: availableBalance,
       },
       pending_payment: {
-        total: this.roundMoney(pendingPayments),
+        total: this.roundMoney(Number(earnings?.pending || 0)),
         month: currentMonth,
       },
       last_payout: {
-        total: lastPayout ? this.roundMoney(Number(lastPayout.amount)) : 0,
-        last_payout: lastPayout
-          ? this.formatDayMonthYear(lastPayout.created_at)
+        total: lastPayout ? this.roundMoney(Number(lastPayout.payable_amount)) : 0,
+        last_payout: lastPayout?.paid_at
+          ? this.formatDayMonthYear(lastPayout.paid_at)
           : null,
       },
       earning_this_month: {
-        total: this.roundMoney(Number(monthlyEarningRaw?.earnings || 0)),
+        total: this.roundMoney(Number(earnings?.this_month || 0)),
         month: currentMonth,
       },
       lifetime_earning: {
-        total: this.roundMoney(Number(finance.total_earned)),
+        total: this.roundMoney(Number(earnings?.lifetime || 0)),
       },
     };
   }
@@ -276,14 +324,14 @@ export class MerchantFinanceService {
     let end: Date;
     let month: string | null = null;
     let monthLabel: string | null = null;
-    let bucketExpression = "DATE_TRUNC('day', txn.created_at)";
+    let bucketExpression = `DATE_TRUNC('day', ${this.parcelEarnedAtSql})`;
     let bucketMode: 'hour' | 'day' | 'month' = 'day';
 
     if (effectiveRange === '24h') {
       const currentHourStart = this.getUtcStartOfHour(now);
       start = this.addUtcHours(currentHourStart, -23);
       end = this.addUtcHours(currentHourStart, 1);
-      bucketExpression = "DATE_TRUNC('hour', txn.created_at)";
+      bucketExpression = `DATE_TRUNC('hour', ${this.parcelEarnedAtSql})`;
       bucketMode = 'hour';
     } else if (effectiveRange === '7d') {
       const todayStart = this.getUtcStartOfDay(now);
@@ -297,7 +345,7 @@ export class MerchantFinanceService {
       const currentMonthStart = this.getUtcStartOfMonth(now);
       start = this.addUtcMonths(currentMonthStart, -11);
       end = this.addUtcMonths(currentMonthStart, 1);
-      bucketExpression = "DATE_TRUNC('month', txn.created_at)";
+      bucketExpression = `DATE_TRUNC('month', ${this.parcelEarnedAtSql})`;
       bucketMode = 'month';
     } else {
       const monthDate = this.parseMonthToUtcDate(query.month);
@@ -314,30 +362,17 @@ export class MerchantFinanceService {
       bucketMode = 'day';
     }
 
-    const rows = await this.transactionRepository
-      .createQueryBuilder('txn')
-      .select(bucketExpression, 'bucket')
-      .addSelect(
-        `COALESCE(SUM(CASE
-          WHEN txn.transaction_type = :creditType THEN txn.amount
-          WHEN txn.transaction_type = :debitType THEN -txn.amount
-          ELSE 0
-        END), 0)`,
-        'earnings',
-      )
-      .where('txn.merchant_id = :merchantId', { merchantId })
-      .andWhere('txn.reference_type IN (:...referenceTypes)', {
-        referenceTypes: this.earningsReferenceTypes,
-      })
-      .andWhere('txn.created_at >= :start', { start })
-      .andWhere('txn.created_at < :end', { end })
-      .groupBy(bucketExpression)
-      .orderBy(bucketExpression, 'ASC')
-      .setParameters({
-        creditType: FinanceTransactionType.CREDIT,
-        debitType: FinanceTransactionType.DEBIT,
-      })
-      .getRawMany<{ bucket: string; earnings: string }>();
+    const merchantProfileId = await this.getMerchantProfileId(merchantId);
+    const rows = merchantProfileId
+      ? await this.completedParcelsQuery(merchantProfileId)
+          .select(bucketExpression, 'bucket')
+          .addSelect(`COALESCE(SUM(${this.parcelPayableSql}), 0)`, 'earnings')
+          .andWhere(`${this.parcelEarnedAtSql} >= :start`, { start })
+          .andWhere(`${this.parcelEarnedAtSql} < :end`, { end })
+          .groupBy(bucketExpression)
+          .orderBy(bucketExpression, 'ASC')
+          .getRawMany<{ bucket: string; earnings: string }>()
+      : [];
 
     const earningsByBucket = new Map<string, number>();
 
@@ -435,6 +470,28 @@ export class MerchantFinanceService {
         daily_average: dailyAverage,
       },
     };
+  }
+
+  private async getMerchantProfileId(userId: string): Promise<string | null> {
+    const merchant = await this.merchantRepository.findOne({
+      where: { user_id: userId },
+      select: { id: true },
+    });
+    return merchant?.id ?? null;
+  }
+
+  private completedParcelsQuery(merchantProfileId?: string) {
+    const query = this.parcelRepository
+      .createQueryBuilder('parcel')
+      .where('parcel.status IN (:...completedStatuses)', {
+        completedStatuses: this.completedParcelStatuses,
+      });
+    if (merchantProfileId !== undefined) {
+      query.andWhere('parcel.merchant_id = :merchantProfileId', {
+        merchantProfileId,
+      });
+    }
+    return query;
   }
 
   private normalizeGraphRange(

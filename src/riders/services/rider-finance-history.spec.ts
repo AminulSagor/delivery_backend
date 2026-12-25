@@ -97,6 +97,7 @@ const ParcelRow = schema(
     'assigned_at',
     'cod_amount',
     'cod_collected_amount',
+    'cod_cleared_at',
     'parcel_tx_id',
     'tracking_number',
     'merchant_order_id',

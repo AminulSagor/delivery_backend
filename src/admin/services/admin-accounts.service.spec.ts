@@ -23,7 +23,6 @@ describe('AdminAccountsService.normalizeAnalyticsRange', () => {
       {} as any,
       {} as any,
       {} as any,
-      {} as any,
     );
 
     const now = new Date();

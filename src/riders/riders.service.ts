@@ -11,6 +11,7 @@ import {
   DataSource,
   EntityManager,
   In,
+  IsNull,
   MoreThan,
   Not,
   Repository,
@@ -1484,8 +1485,10 @@ export class RidersService {
       },
     });
 
+    // Matches the Completed tab: cleared once the hub collects the cash.
     const completedDeliveries = await this.parcelRepository.count({
       where: {
+        cod_cleared_at: IsNull(),
         is_return_parcel: false,
         rider_action_rider_id: riderId,
         rider_action_at: Between(todayStart, todayEnd),

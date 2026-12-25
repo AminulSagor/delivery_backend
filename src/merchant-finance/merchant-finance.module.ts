@@ -6,6 +6,7 @@ import { MerchantFinance } from './entities/merchant-finance.entity';
 import { MerchantFinanceTransaction } from './entities/merchant-finance-transaction.entity';
 import { User } from '../users/entities/user.entity';
 import { Merchant } from '../merchant/entities/merchant.entity';
+import { MerchantInvoice } from '../merchant/entities/merchant-invoice.entity';
 import { Parcel } from '../parcels/entities/parcel.entity';
 
 @Module({
@@ -16,6 +17,7 @@ import { Parcel } from '../parcels/entities/parcel.entity';
       User,
       Merchant,
       Parcel,
+      MerchantInvoice,
     ]),
   ],
   controllers: [MerchantFinanceController],

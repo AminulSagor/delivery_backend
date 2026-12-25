@@ -19,6 +19,7 @@ import { PickupRequestStatus } from '../../common/enums/pickup-request-status.en
 import { subDays } from 'date-fns';
 import {
   getDhakaMonthToDateRange,
+  getDhakaCompletedMonthShare,
   getDhakaTodayRange,
 } from '../../common/utils/dhaka-date.util';
 import { RiderFinanceSummaryMetric } from '../dto/rider-finance-summary-breakdown-query.dto';
@@ -128,7 +129,13 @@ export class RiderFinanceService {
       monthStart,
       todayEnd,
     );
-    const fixedSalaryThisMonth = Number(rider.fixed_salary) || 0;
+    // The salary is earned by completing the month, so it is added on the
+    // month's last day. Until then only commission counts. A rider who started
+    // mid-month gets the share for the days since approval.
+    const fixedSalaryThisMonth = this.roundMoney(
+      (Number(rider.fixed_salary) || 0) *
+        getDhakaCompletedMonthShare(rider.approved_at ?? rider.created_at),
+    );
     const earningsToday = this.roundMoney(commissionToday);
     const earningsMonth = this.roundMoney(
       fixedSalaryThisMonth + commissionThisMonth,
@@ -152,6 +159,7 @@ export class RiderFinanceService {
       where: { rider_id: riderId, hub_id: rider.hub_id },
       order: { settled_at: 'DESC', created_at: 'DESC' },
     });
+    const cashSettlementDue = Number(latestSettlement?.new_due_amount ?? 0);
 
     // 5. Tasks for today cards (pickups + deliveries + today's returned parcels)
     const tasksForToday = await this.calculateTasksForToday(
@@ -181,7 +189,7 @@ export class RiderFinanceService {
             total: earningsToday,
           },
           this_month: {
-            fixed_salary: this.roundMoney(fixedSalaryThisMonth),
+            fixed_salary: fixedSalaryThisMonth,
             commission: this.roundMoney(commissionThisMonth),
             total: earningsMonth,
           },
@@ -203,7 +211,10 @@ export class RiderFinanceService {
         },
         cod_collected: {
           title: 'COD Collected',
-          total: codSummary.total_collected_amount,
+          // Cash the rider still has to hand over, including any earlier due.
+          total: this.roundMoney(
+            codSummary.total_collected_amount + cashSettlementDue,
+          ),
         },
         earning_today: {
           title: 'Earning Today',
@@ -212,7 +223,7 @@ export class RiderFinanceService {
       },
       lifetime_cash_collection_30_days: lifetimeCashCollection,
       cod_summary_today: codSummary,
-      cash_settlement_due: Number(latestSettlement?.new_due_amount ?? 0),
+      cash_settlement_due: cashSettlementDue,
       summary: {
         date_range: {
           start: summaryStart,
@@ -401,7 +412,8 @@ export class RiderFinanceService {
     start: Date,
     end: Date,
   ): Promise<number> {
-    // Commission is earned on successful delivery statuses
+    // Commission is earned on successful delivery statuses, including parcels
+    // whose price was changed. Keep this in line with the salary payment.
     const commissionableStatuses = [
       ParcelStatus.DELIVERED,
       ParcelStatus.PARTIAL_DELIVERY,
@@ -414,7 +426,6 @@ export class RiderFinanceService {
         assigned_rider_id: rider.id,
         status: In(commissionableStatuses),
         delivered_at: Between(start, end),
-        is_price_changed: false, // exclude price-changed parcels from commissionable count
       },
     });
 
@@ -432,29 +443,29 @@ export class RiderFinanceService {
     riderId: string,
     start: Date,
     end: Date,
+    onlyWithRider = false,
   ): Promise<number> {
-    // Cash collected from parcels
+    // Cash collected from parcels, including ones whose price was changed:
+    // the hub expects that cash too.
     // Assuming 'cod_collected_amount' is the field tracking actual cash collected by rider
-    const { total } = await this.parcelRepository
+    const query = this.parcelRepository
       .createQueryBuilder('parcel')
       .select('SUM(parcel.cod_collected_amount)', 'total')
       .where('parcel.assigned_rider_id = :riderId', { riderId })
-      .andWhere('parcel.delivered_at BETWEEN :start AND :end', { start, end })
-      // Exclude parcels with price changed since they shouldn't count toward delivered cash for this endpoint
-      .andWhere(
-        '(parcel.is_price_changed IS NULL OR parcel.is_price_changed = false)',
-      )
-      .getRawOne();
+      .andWhere('parcel.delivered_at BETWEEN :start AND :end', { start, end });
+    if (onlyWithRider) query.andWhere('parcel.cod_cleared_at IS NULL');
+    const { total } = await query.getRawOne();
 
     return Number(total) || 0;
   }
 
   private async calculateCODSummary(riderId: string, start: Date, end: Date) {
-    // Total Collected Amount (Today)
+    // Collected today and not yet handed over to the hub
     const totalCollected = await this.calculateCashCollection(
       riderId,
       start,
       end,
+      true,
     );
 
     // Total Pending (Out for Delivery Today)

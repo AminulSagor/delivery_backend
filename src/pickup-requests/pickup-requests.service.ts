@@ -640,7 +640,8 @@ export class PickupRequestsService {
   }
 
   /**
-   * Get completed pickups for hub (PICKED_UP status)
+   * Get completed pickups for hub: PICKED_UP requests, plus pickups the rider
+   * has reported that stay CONFIRMED until the hub receives the parcels.
    * Groups by store+date - same store on same day shows combined pickup_count
    *
    * Shows pickups that riders have completed with rider info
@@ -657,9 +658,15 @@ export class PickupRequestsService {
         .leftJoinAndSelect('pickup.store', 'store')
         .leftJoinAndSelect('pickup.completedByRider', 'completedByRider')
         .leftJoinAndSelect('completedByRider.user', 'completedRiderUser')
-        .where('pickup.status = :status', {
-          status: PickupRequestStatus.PICKED_UP,
-        });
+        .leftJoinAndSelect('pickup.assignedRider', 'assignedRider')
+        .leftJoinAndSelect('assignedRider.user', 'assignedRiderUser')
+        .where(
+          '(pickup.status = :status OR (pickup.status = :reportedStatus AND pickup.picked_up_count > 0))',
+          {
+            status: PickupRequestStatus.PICKED_UP,
+            reportedStatus: PickupRequestStatus.CONFIRMED,
+          },
+        );
       if (hubId) {
         queryBuilder.andWhere('pickup.hub_id = :hubId', { hubId });
       }
@@ -672,6 +679,8 @@ export class PickupRequestsService {
             OR LOWER(COALESCE(store.business_address, '')) LIKE :search
             OR LOWER(COALESCE(completedRiderUser.full_name, '')) LIKE :search
             OR LOWER(COALESCE(completedRiderUser.phone, '')) LIKE :search
+            OR LOWER(COALESCE(assignedRiderUser.full_name, '')) LIKE :search
+            OR LOWER(COALESCE(assignedRiderUser.phone, '')) LIKE :search
             OR LOWER(COALESCE(pickup.comment, '')) LIKE :search)`,
           { search: `%${search.trim().toLowerCase()}%` },
         );
@@ -687,14 +696,20 @@ export class PickupRequestsService {
       for (const pr of pickupRequests) {
         const dateKey = pr.created_at.toISOString().split('T')[0]; // YYYY-MM-DD
         const key = `${pr.store_id}-${dateKey}`;
+        const isReported = this.isAwaitingReceipt(pr);
+        const completedRider = isReported
+          ? pr.assignedRider
+          : pr.completedByRider;
+        const pickupCount = isReported
+          ? pr.picked_up_count
+          : pr.estimated_parcels;
 
         if (grouped.has(key)) {
           // Increment pickup_count for existing entry
           const existing = grouped.get(key);
-          existing.pickup_count += pr.estimated_parcels;
+          existing.pickup_count += pickupCount;
           existing.request_codes.push(pr.request_code);
           // Track all riders who completed pickups for this store+date
-          const completedRider = pr.completedByRider;
           if (
             completedRider &&
             !existing.riders.some((r: any) => r.id === completedRider.id)
@@ -719,21 +734,21 @@ export class PickupRequestsService {
             store_name: pr.store?.business_name || 'Unknown Store',
             store_phone: pr.store?.phone_number || 'N/A',
             comment: pr.comment,
-            pickup_count: pr.estimated_parcels,
-            status: pr.status,
-            rider: pr.completedByRider
+            pickup_count: pickupCount,
+            status: PickupRequestStatus.PICKED_UP,
+            rider: completedRider
               ? {
-                  id: pr.completedByRider.id,
-                  name: pr.completedByRider.user?.full_name || 'Unknown',
-                  phone: pr.completedByRider.user?.phone || 'N/A',
+                  id: completedRider.id,
+                  name: completedRider.user?.full_name || 'Unknown',
+                  phone: completedRider.user?.phone || 'N/A',
                 }
               : null,
-            riders: pr.completedByRider
+            riders: completedRider
               ? [
                   {
-                    id: pr.completedByRider.id,
-                    name: pr.completedByRider.user?.full_name || 'Unknown',
-                    phone: pr.completedByRider.user?.phone || 'N/A',
+                    id: completedRider.id,
+                    name: completedRider.user?.full_name || 'Unknown',
+                    phone: completedRider.user?.phone || 'N/A',
                   },
                 ]
               : [],
@@ -781,7 +796,8 @@ export class PickupRequestsService {
   /**
    * Get pickup requests accepted by riders (CONFIRMED) for hub (Hub Manager)
    *
-   * Shows pickups that riders are currently going to pick up
+   * Shows pickups that riders are currently going to pick up. Once a rider
+   * reports the quantity, the pickup moves to the completed list instead.
    */
   async getAcceptedPickupsForHub(
     hubId: string | null,
@@ -801,7 +817,8 @@ export class PickupRequestsService {
         .leftJoinAndSelect('assignedRider.user', 'riderUser')
         .where('pickup.status = :status', {
           status: PickupRequestStatus.CONFIRMED,
-        });
+        })
+        .andWhere('pickup.picked_up_count = 0');
 
       if (hubId) {
         queryBuilder.andWhere('pickup.hub_id = :hubId', { hubId });

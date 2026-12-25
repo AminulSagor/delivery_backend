@@ -81,6 +81,53 @@ describe('RiderFinanceService', () => {
   });
 
   describe('getFinanceSummary', () => {
+    it.each([
+      ['2026-04-30T12:00:00.000Z', 1000],
+      ['2026-04-29T17:59:59.000Z', 0], // 29 April 23:59 in Dhaka
+      ['2026-04-29T18:00:00.000Z', 1000], // 30 April 00:00 in Dhaka
+      ['2026-04-30T18:00:00.000Z', 0], // 1 May 00:00 in Dhaka
+      ['2026-02-28T12:00:00.000Z', 1000],
+      ['2028-02-28T12:00:00.000Z', 0], // leap year
+      ['2028-02-29T12:00:00.000Z', 1000],
+      ['2026-12-31T12:00:00.000Z', 1000],
+    ])('adds the fixed salary only on the last day (%s)', async (now, salary) => {
+      jest.setSystemTime(new Date(now));
+      mockParcelRepo.count.mockResolvedValue(0);
+      mockPickupRepo.count.mockResolvedValue(0);
+      mockQueryBuilder.getCount.mockResolvedValue(0);
+      mockQueryBuilder.getRawOne.mockResolvedValue({ total: 0, pending: 0 });
+
+      const { earnings } = await service.getFinanceSummary('rider-1');
+
+      expect(earnings.this_month).toBe(salary);
+      expect(earnings.breakdown.this_month.fixed_salary).toBe(salary);
+    });
+
+    it.each([
+      ['approved on the 21st', { approved_at: new Date('2026-04-21T05:00:00Z') }, 5000],
+      ['approved on the last day', { approved_at: new Date('2026-04-30T05:00:00Z') }, 500],
+      // 20 April 18:00 UTC is already 21 April in Dhaka.
+      ['approved just after Dhaka midnight', { approved_at: new Date('2026-04-20T18:00:00Z') }, 5000],
+      ['approved on the 1st', { approved_at: new Date('2026-04-01T05:00:00Z') }, 15000],
+      ['approved last month', { approved_at: new Date('2026-03-20T05:00:00Z') }, 15000],
+      ['created by admin on the 21st', { approved_at: null, created_at: new Date('2026-04-21T05:00:00Z') }, 5000],
+    ])('gives a new rider only their share of the first month: %s', async (_, dates, salary) => {
+      jest.setSystemTime(new Date('2026-04-30T12:00:00.000Z'));
+      mockRiderRepo.findOne.mockResolvedValueOnce({
+        ...mockRider,
+        ...dates,
+        fixed_salary: '15000.00',
+      });
+      mockParcelRepo.count.mockResolvedValue(0);
+      mockPickupRepo.count.mockResolvedValue(0);
+      mockQueryBuilder.getCount.mockResolvedValue(0);
+      mockQueryBuilder.getRawOne.mockResolvedValue({ total: 0, pending: 0 });
+
+      const { earnings } = await service.getFinanceSummary('rider-1');
+
+      expect(earnings.this_month).toBe(salary);
+    });
+
     it('should calculate summary correctly', async () => {
       // Mock Earnings count (Today)
       mockParcelRepo.count.mockResolvedValueOnce(5); // 5 delivered today
@@ -110,16 +157,20 @@ describe('RiderFinanceService', () => {
       const result = await service.getFinanceSummary('rider-1');
 
       expect(result.earnings.today).toBe(5 * 20); // 100
-      expect(result.earnings.this_month).toBe(1000 + 100 * 20); // 3000
+      // Price-changed parcels earn commission too, as in the salary payment.
+      expect(mockParcelRepo.count.mock.calls[0][0].where).not.toHaveProperty(
+        'is_price_changed',
+      );
+      expect(result.earnings.this_month).toBe(100 * 20); // commission only
       expect(result.earnings.breakdown.today).toEqual({
         fixed_salary: 0,
         commission: 100,
         total: 100,
       });
       expect(result.earnings.breakdown.this_month).toEqual({
-        fixed_salary: 1000,
+        fixed_salary: 0,
         commission: 2000,
-        total: 3000,
+        total: 2000,
       });
       expect(result.tasks_for_today.total).toBe(19);
       expect(result.tasks_for_today.pickups).toBe(5);
@@ -129,7 +180,8 @@ describe('RiderFinanceService', () => {
       expect(result.cards.tasks_for_today.pickups).toBe(5);
       expect(result.cards.tasks_for_today.deliveries).toBe(12);
       expect(result.cards.tasks_for_today.returned).toBe(2);
-      expect(result.cards.cod_collected.total).toBe(1000);
+      // Cash still with the rider plus the due left from the last settlement.
+      expect(result.cards.cod_collected.total).toBe(1100.25);
       expect(result.cards.earning_today.total).toBe(100);
       expect(result.lifetime_cash_collection_30_days).toBe(5000);
       expect(result.cod_summary_today.total_collected_amount).toBe(1000);

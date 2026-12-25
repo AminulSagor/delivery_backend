@@ -202,4 +202,43 @@ describe('PickupRequestsService hub search', () => {
       { search: '%uttara%' },
     );
   });
+
+  it('moves a reported pickup from assigned to completed before the hub receives it', async () => {
+    const assignedBuilder = createQueryBuilder();
+    await createSearchService(assignedBuilder).getAcceptedPickupsForHub('hub-1');
+    expect(assignedBuilder.andWhere).toHaveBeenCalledWith(
+      'pickup.picked_up_count = 0',
+    );
+
+    const completedBuilder = createQueryBuilder();
+    completedBuilder.getMany.mockResolvedValue([
+      {
+        id: 'reported',
+        store_id: 'store-1',
+        request_code: 'REQ-2001',
+        status: PickupRequestStatus.CONFIRMED,
+        estimated_parcels: 2,
+        picked_up_count: 1,
+        picked_up_at: new Date('2026-12-18T06:00:00Z'),
+        created_at: new Date('2026-12-18T05:00:00Z'),
+        assignedRider: {
+          id: 'rider-1',
+          user: { full_name: 'Test Rider', phone: '01700000000' },
+        },
+        completedByRider: null,
+      },
+    ]);
+    const { items } = await createSearchService(
+      completedBuilder,
+    ).getConfirmedPickupsForHub('hub-1');
+
+    expect(items).toEqual([
+      expect.objectContaining({
+        id: 'reported',
+        status: PickupRequestStatus.PICKED_UP,
+        pickup_count: 1,
+        rider: { id: 'rider-1', name: 'Test Rider', phone: '01700000000' },
+      }),
+    ]);
+  });
 });

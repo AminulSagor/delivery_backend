@@ -24,6 +24,7 @@ import { format, endOfMonth, startOfMonth } from 'date-fns';
 import { PayoutTransaction } from '../merchant/entities/payout-transaction.entity';
 import { AdminAccountStatement } from '../admin/entities/admin-account-statement.entity';
 import { AccountTransactionType } from '../common/enums/account-type.enum';
+import { getDhakaMonthShareSince } from '../common/utils/dhaka-date.util';
 import * as ExcelJS from 'exceljs';
 import PDFDocument = require('pdfkit');
 
@@ -1006,9 +1007,12 @@ export class SalaryService {
     incrementModifiers?: SalaryIncrementModifiersDto,
     monthlyModifiers?: MonthlySalaryModifiersDto,
   ): Promise<SalaryBreakdown> {
-    const basic_salary = this.toMoney(staff.fixed_salary);
+    const monthly_salary = this.toMoney(staff.fixed_salary);
+    const basic_salary = this.roundMoney(
+      monthly_salary * (await this.resolveMonthShare(staff)),
+    );
     const per_day = this.roundMoney(
-      basic_salary / this.getDaysInCurrentMonth(),
+      monthly_salary / this.getDaysInCurrentMonth(),
     );
 
     const commission = await this.resolveCommission(staff);
@@ -1068,6 +1072,18 @@ export class SalaryService {
       previous_month,
       calculated_payment_amount,
     };
+  }
+
+  /** Riders who started this month earn only their share of the fixed salary. */
+  private async resolveMonthShare(staff: Staff): Promise<number> {
+    if (staff.position !== StaffPosition.RIDER) return 1;
+
+    const rider = await this.riderRepository.findOne({
+      where: { user_id: staff.user_id },
+    });
+    return rider
+      ? getDhakaMonthShareSince(rider.approved_at ?? rider.created_at)
+      : 1;
   }
 
   private async resolveCommission(

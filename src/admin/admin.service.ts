@@ -5,7 +5,7 @@ import {
   BadRequestException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { In, Repository, SelectQueryBuilder } from 'typeorm';
+import { Repository, SelectQueryBuilder } from 'typeorm';
 import { User } from '../users/entities/user.entity';
 import { Merchant } from '../merchant/entities/merchant.entity';
 import { MerchantPayoutMethod } from '../merchant/entities/merchant-payout-method.entity';
@@ -35,19 +35,12 @@ import { ParcelsService } from '../parcels/parcels.service';
 import { AdminCreateParcelDto } from '../parcels/dto/admin-create-parcel.dto';
 import { PaginatedResponse } from '../common/dto/pagination.dto';
 import { NotificationsService } from '../notifications/notifications.service';
+import { MerchantInvoiceService } from '../merchant/services/merchant-invoice.service';
+import { InvoiceCalculationService } from '../merchant/services/invoice-calculation.service';
 import {
   NotificationCategory,
   NotificationEntityType,
 } from '../notifications/notification.types';
-
-export const MERCHANT_CLEARANCE_FINAL_STATUSES: ParcelStatus[] = [
-  ParcelStatus.DELIVERED,
-  ParcelStatus.RETURNED,
-  ParcelStatus.PAID_RETURN,
-  ParcelStatus.PARTIAL_DELIVERY,
-  ParcelStatus.EXCHANGE,
-  ParcelStatus.RETURN_TO_MERCHANT,
-];
 
 @Injectable()
 export class AdminService {
@@ -74,6 +67,8 @@ export class AdminService {
     private merchantService: MerchantService,
     private parcelsService: ParcelsService,
     private notificationsService: NotificationsService,
+    private merchantInvoiceService: MerchantInvoiceService,
+    private invoiceCalculationService: InvoiceCalculationService,
   ) {}
 
   async create(dto: CreateAdminDto): Promise<User> {
@@ -1096,7 +1091,8 @@ export class AdminService {
 
   /**
    * Get merchant clearance list
-   * Shows merchants with unpaid parcels that reached a final lifecycle status.
+   * Shows what merchants are owed for processed parcels that are not on an
+   * invoice yet, using the same rule and amounts as invoice creation.
    */
   async getMerchantClearanceList(query: {
     page?: number;
@@ -1110,19 +1106,15 @@ export class AdminService {
   }> {
     const { page = 1, limit = 10, merchantId, search } = query;
 
-    // Build where clause
-    const whereClause: any = {
-      paid_to_merchant: false,
-      status: In(MERCHANT_CLEARANCE_FINAL_STATUSES),
-    };
+    const eligibleParcels = this.merchantInvoiceService
+      .invoiceEligibleParcels()
+      .andWhere('parcel.merchant_id IS NOT NULL');
     if (merchantId) {
-      whereClause.merchant_id = merchantId;
+      eligibleParcels.andWhere('parcel.merchant_id = :merchantId', {
+        merchantId,
+      });
     }
-
-    // Get all unpaid parcels whose lifecycle is complete.
-    const unpaidParcels = await this.parcelRepository.find({
-      where: whereClause,
-    });
+    const unpaidParcels = await eligibleParcels.getMany();
 
     // Group parcels by merchant_id (which is actually Merchant.id, not User.id)
     const parcelsByMerchant = new Map<string, typeof unpaidParcels>();
@@ -1191,28 +1183,13 @@ export class AdminService {
       ([mid, data]) => {
         const parcels = data.parcels;
 
-        // Calculate totals
-        const totalCollectedAmount = parcels.reduce(
-          (sum, p) => sum + Number(p.cod_collected_amount || p.cod_amount || 0),
-          0,
-        );
-
-        const totalDeliveryCharge = parcels.reduce(
-          (sum, p) => sum + Number(p.delivery_charge || 0),
-          0,
-        );
-
-        const totalReturnCharge = parcels.reduce(
-          (sum, p) => sum + Number(p.return_charge || 0),
-          0,
-        );
-
-        const dueAmount =
-          totalCollectedAmount - totalDeliveryCharge - totalReturnCharge;
+        const totals =
+          this.invoiceCalculationService.calculateInvoiceTotals(parcels);
 
         const totalReturned = parcels.filter(
           (p) =>
             p.status === ParcelStatus.RETURNED ||
+            p.status === ParcelStatus.RETURNED_TO_HUB ||
             p.status === ParcelStatus.RETURN_TO_MERCHANT ||
             p.status === ParcelStatus.PAID_RETURN,
         ).length;
@@ -1224,10 +1201,10 @@ export class AdminService {
           total_parcels: parcels.length,
           total_delivered: parcels.length - totalReturned, // Adjusted delivered to not include returned
           total_returned: totalReturned,
-          total_collected_amount: totalCollectedAmount,
-          total_delivery_charge: totalDeliveryCharge,
-          total_return_charge: totalReturnCharge,
-          total_due_amount: dueAmount,
+          total_collected_amount: totals.total_cod_collected,
+          total_delivery_charge: totals.total_delivery_charges,
+          total_return_charge: totals.total_return_charges,
+          total_due_amount: totals.payable_amount,
         };
       },
     );

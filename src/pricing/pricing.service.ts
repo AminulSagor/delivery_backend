@@ -28,7 +28,11 @@ import { Store } from '../stores/entities/store.entity';
  * FIXED weight charge values per zone
  * These values are NOT configurable by admin
  */
-const FIXED_FREE_WEIGHT_KG = 0.5; // First 0.5 kg is always FREE
+const FIXED_FREE_WEIGHT_KG: Record<PricingZone, number> = {
+  [PricingZone.INSIDE_DHAKA]: 0.5, // First 0.5 kg is FREE
+  [PricingZone.SUB_DHAKA]: 1, // First 1 kg is FREE
+  [PricingZone.OUTSIDE_DHAKA]: 1, // First 1 kg is FREE
+};
 
 const FIXED_CHARGE_PER_STEP: Record<PricingZone, number> = {
   [PricingZone.INSIDE_DHAKA]: 10, // 10 BDT per step
@@ -39,7 +43,7 @@ const FIXED_CHARGE_PER_STEP: Record<PricingZone, number> = {
 /**
  * Default pricing configurations per zone
  * Admin can configure: delivery_charge, weight_step_kg, cod_percentage
- * Fixed values: free_weight_kg (0.5), charge_per_step (10/20)
+ * Fixed values: free_weight_kg (0.5/1), charge_per_step (10/20)
  */
 const DEFAULT_PRICING_CONFIGS: Record<
   PricingZone,
@@ -352,7 +356,7 @@ export class PricingService {
    * Create new pricing configuration for a store + zone
    *
    * Admin configures: delivery_charge, weight_step_kg, cod_percentage
-   * Fixed values: free_weight_kg (0.5), charge_per_step (10/20 based on zone)
+   * Fixed values: free_weight_kg (0.5/1) and charge_per_step (10/20), based on zone
    */
   async create(
     createDto: CreatePricingConfigurationDto,
@@ -990,14 +994,14 @@ export class PricingService {
    * Calculate weight charge based on zone-specific rules
    *
    * FIXED VALUES:
-   * - free_weight_kg = 0.5 kg (always free)
+   * - free_weight_kg = 0.5 kg (INSIDE_DHAKA) or 1 kg (SUB_DHAKA, OUTSIDE_DHAKA)
    * - charge_per_step = 10 BDT (INSIDE_DHAKA) or 20 BDT (SUB_DHAKA, OUTSIDE_DHAKA)
    *
    * CONFIGURABLE (from PricingConfiguration):
    * - weight_step_kg (step size)
    *
    * ALGORITHM:
-   * 1. Subtract 0.5 kg from parcel weight
+   * 1. Subtract the zone's free weight from parcel weight
    * 2. If remaining weight <= 0, charge = 0
    * 3. Divide remaining weight by zone's weight step
    * 4. Round UP to nearest whole number (any fraction = 1 step)
@@ -1014,7 +1018,7 @@ export class PricingService {
     weightKg: number,
   ): Promise<WeightChargeCalculationResult> {
     // FIXED values
-    const freeWeightKg = FIXED_FREE_WEIGHT_KG; // Always 0.5 kg
+    const freeWeightKg = FIXED_FREE_WEIGHT_KG[zone]; // 0.5 or 1 based on zone
     const chargePerStep = FIXED_CHARGE_PER_STEP[zone]; // 10 or 20 based on zone
 
     // Get configurable weight step from store config or global default.
@@ -1131,7 +1135,7 @@ export class PricingService {
       cod_percentage: defaults.cod_percentage,
       discount_percentage: defaults.discount_percentage,
       // Fixed values
-      free_weight_kg: FIXED_FREE_WEIGHT_KG,
+      free_weight_kg: FIXED_FREE_WEIGHT_KG[zone],
       charge_per_step: FIXED_CHARGE_PER_STEP[zone],
     };
   }

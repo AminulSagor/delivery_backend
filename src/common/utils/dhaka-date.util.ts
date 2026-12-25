@@ -43,3 +43,36 @@ export function getDhakaMonthToDateRange(now: Date = new Date()): {
     end: today.end,
   };
 }
+
+/**
+ * Share of the current Bangladesh month covered by someone who started at
+ * `startedAt`: 1 for a full month, or the days from the start date (inclusive)
+ * to the end of the month over the days in the month.
+ */
+export function getDhakaMonthShareSince(
+  startedAt: Date,
+  now: Date = new Date(),
+): number {
+  const monthStart = getDhakaMonthToDateRange(now).start.getTime();
+  const nextMonthStart = getDhakaMonthToDateRange(
+    new Date(monthStart + 32 * 24 * 60 * 60 * 1000),
+  ).start.getTime();
+  const firstDay = Math.max(
+    monthStart,
+    getDhakaTodayRange(startedAt).start.getTime(),
+  );
+  return (
+    Math.max(0, nextMonthStart - firstDay) / (nextMonthStart - monthStart)
+  );
+}
+
+/** Same share, but 0 until the last day of the month. */
+export function getDhakaCompletedMonthShare(
+  startedAt: Date,
+  now: Date = new Date(),
+): number {
+  const tomorrow = new Date(getDhakaTodayRange(now).end.getTime() + 1);
+  const isLastDay =
+    getDhakaMonthToDateRange(tomorrow).start.getTime() === tomorrow.getTime();
+  return isLastDay ? getDhakaMonthShareSince(startedAt, now) : 0;
+}

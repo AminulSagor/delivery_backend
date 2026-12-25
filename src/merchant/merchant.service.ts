@@ -1214,6 +1214,7 @@ export class MerchantService {
       )
       .where('parcel.merchant_id = :merchantId', { merchantId })
       .andWhere('parcel.is_cod = true')
+      .andWhere('parcel.received_at IS NOT NULL') // Count only after hub receipt
       .andWhere('parcel.status != :cancelledStatus', {
         cancelledStatus: ParcelStatus.CANCELLED,
       })

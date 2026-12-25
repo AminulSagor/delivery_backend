@@ -16,6 +16,7 @@ import {
   FindOptionsWhere,
   In,
   IsNull,
+  Not,
   SelectQueryBuilder,
   DataSource,
 } from 'typeorm';
@@ -418,6 +419,7 @@ export class ParcelsService {
   /**
    * Get today's parcel summary for merchant
    * Shows count and total COD amount for each status category
+   * Partial deliveries count the COD actually collected, not the full COD
    */
   async getTodaySummary(
     merchantId: string,
@@ -451,13 +453,19 @@ export class ParcelsService {
     ): Promise<{ count: number; amount: number }> => {
       const parcels = await this.parcelRepository.find({
         where: whereCondition,
-        select: ['id', 'cod_amount'],
+        select: ['id', 'status', 'cod_amount', 'cod_collected_amount'],
       });
 
       return {
         count: parcels.length,
         amount: parcels.reduce(
-          (sum, p) => sum + (Number(p.cod_amount) || 0),
+          (sum, p) =>
+            sum +
+            (Number(
+              p.status === ParcelStatus.PARTIAL_DELIVERY
+                ? p.cod_collected_amount
+                : p.cod_amount,
+            ) || 0),
           0,
         ),
       };
@@ -644,12 +652,17 @@ export class ParcelsService {
       };
     };
 
-    // 1. Total Parcel
+    // A parcel counts only after a hub has received it. Linked return parcels are
+    // created inside the hub without a received_at, so they never count twice.
+    const receivedByHub: FindOptionsWhere<Parcel> = {
+      merchant_id: merchantId,
+      received_at: Not(IsNull()),
+    };
+
+    // 1. Total Parcel (received)
     const totalParcel = await calculateStats(
       this.applyCreatedAtDateRange(
-        {
-          merchant_id: merchantId,
-        },
+        receivedByHub,
         dateRange,
       ),
     );
@@ -700,48 +713,24 @@ export class ParcelsService {
     );
 
     // 6. Pending Delivery
-    // Parcels that are still moving through the delivery flow
+    // Received parcels that are still moving through the delivery flow
     // and have not reached a final delivery/return state.
     const pendingDelivery = await calculateStats(
       this.applyCreatedAtDateRange(
-        [
-          {
-            merchant_id: merchantId,
-            status: ParcelStatus.PENDING,
-          },
-          {
-            merchant_id: merchantId,
-            status: ParcelStatus.OUT_FOR_PICKUP,
-          },
-          {
-            merchant_id: merchantId,
-            status: ParcelStatus.PICKED_UP,
-          },
-          {
-            merchant_id: merchantId,
-            status: ParcelStatus.IN_TRANSIT,
-          },
-          {
-            merchant_id: merchantId,
-            status: ParcelStatus.IN_HUB,
-          },
-          {
-            merchant_id: merchantId,
-            status: ParcelStatus.ASSIGNED_TO_RIDER,
-          },
-          {
-            merchant_id: merchantId,
-            status: ParcelStatus.ASSIGNED_TO_THIRD_PARTY,
-          },
-          {
-            merchant_id: merchantId,
-            status: ParcelStatus.OUT_FOR_DELIVERY,
-          },
-          {
-            merchant_id: merchantId,
-            status: ParcelStatus.DELIVERY_RESCHEDULED,
-          },
-        ],
+        {
+          ...receivedByHub,
+          status: In([
+            ParcelStatus.PENDING,
+            ParcelStatus.OUT_FOR_PICKUP,
+            ParcelStatus.PICKED_UP,
+            ParcelStatus.IN_TRANSIT,
+            ParcelStatus.IN_HUB,
+            ParcelStatus.ASSIGNED_TO_RIDER,
+            ParcelStatus.ASSIGNED_TO_THIRD_PARTY,
+            ParcelStatus.OUT_FOR_DELIVERY,
+            ParcelStatus.DELIVERY_RESCHEDULED,
+          ]),
+        },
         dateRange,
       ),
     );
@@ -784,27 +773,18 @@ export class ParcelsService {
     // - RETURN_TO_MERCHANT
     // - PAID_RETURN
     //
-    // Percentage = returned parcels / total parcels * 100
+    // Percentage = returned received parcels / total received parcels * 100
     const returned = await calculateStats(
       this.applyCreatedAtDateRange(
-        [
-          {
-            merchant_id: merchantId,
-            status: ParcelStatus.RETURNED,
-          },
-          {
-            merchant_id: merchantId,
-            status: ParcelStatus.RETURNED_TO_HUB,
-          },
-          {
-            merchant_id: merchantId,
-            status: ParcelStatus.RETURN_TO_MERCHANT,
-          },
-          {
-            merchant_id: merchantId,
-            status: ParcelStatus.PAID_RETURN,
-          },
-        ],
+        {
+          ...receivedByHub,
+          status: In([
+            ParcelStatus.RETURNED,
+            ParcelStatus.RETURNED_TO_HUB,
+            ParcelStatus.RETURN_TO_MERCHANT,
+            ParcelStatus.PAID_RETURN,
+          ]),
+        },
         dateRange,
       ),
     );
@@ -1227,10 +1207,10 @@ export class ParcelsService {
    * Calculate all charges for a parcel using zone-based weight charging
    *
    * WEIGHT CHARGE ALGORITHM (per zone):
-   * 1. First 0.5 kg is FREE for all zones
+   * 1. Free weight: 0.5 kg for INSIDE_DHAKA, 1 kg for SUB_DHAKA and OUTSIDE_DHAKA
    * 2. Remaining weight is charged per step:
    *    - INSIDE_DHAKA: 0.5 kg steps, 10 BDT/step
-   *    - SUB_DHAKA: 2.0 kg steps, 20 BDT/step
+   *    - SUB_DHAKA: 1.0 kg steps, 20 BDT/step
    *    - OUTSIDE_DHAKA: 1.0 kg steps, 20 BDT/step
    * 3. Steps are rounded UP (any fraction = 1 step)
    *
@@ -2460,7 +2440,7 @@ export class ParcelsService {
       const defaults = this.pricingService.getDefaultPricingValues(pricingZone);
 
       // Fixed values (not configurable)
-      const freeWeightKg = defaults.free_weight_kg; // Always 0.5 kg
+      const freeWeightKg = defaults.free_weight_kg; // 0.5 for INSIDE_DHAKA, 1 for others
       const chargePerStep = defaults.charge_per_step; // 10 for INSIDE_DHAKA, 20 for others
 
       // Configurable values
@@ -4656,8 +4636,9 @@ export class ParcelsService {
       where.status = In([ParcelStatus.ASSIGNED_TO_RIDER, ParcelStatus.OUT_FOR_DELIVERY]);
       where.is_return_parcel = false;
     } else {
-      // Every rider action completed today appears here immediately, even
-      // before hub confirmation. Operational status may later change.
+      // Every rider action completed today appears here immediately and leaves
+      // once the hub has collected its cash.
+      where.cod_cleared_at = IsNull();
       where.rider_action_rider_id = riderId;
       where.rider_action_at = Between(todayStart, todayEnd);
       where.rider_action_status = In([
@@ -4709,6 +4690,7 @@ export class ParcelsService {
       where.status = ParcelStatus.ASSIGNED_TO_RIDER;
       where.is_return_parcel = true;
     } else {
+      where.cod_cleared_at = IsNull();
       where.rider_action_rider_id = riderId;
       where.rider_action_at = Between(todayStart, todayEnd);
       where.rider_action_status = In([

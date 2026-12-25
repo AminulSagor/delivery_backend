@@ -13,13 +13,13 @@ import { PricingZone } from '../../common/enums/pricing-zone.enum';
  * DTO for creating pricing configuration per store per zone
  *
  * WEIGHT CHARGE RULES (FIXED VALUES):
- * - First 0.5 kg is ALWAYS FREE (fixed)
+ * - Free weight: 0.5 kg for INSIDE_DHAKA, 1 kg for SUB_DHAKA & OUTSIDE_DHAKA (fixed)
  * - Charge per step: 10 BDT for INSIDE_DHAKA, 20 BDT for SUB_DHAKA & OUTSIDE_DHAKA (fixed)
  * - Weight step size is configurable per zone
  *
  * DEFAULT WEIGHT STEP BY ZONE:
  * - INSIDE_DHAKA: 0.5 kg per step
- * - SUB_DHAKA: 2.0 kg per step
+ * - SUB_DHAKA: 1.0 kg per step
  * - OUTSIDE_DHAKA: 1.0 kg per step
  */
 export class CreatePricingConfigurationDto {
@@ -45,7 +45,7 @@ export class CreatePricingConfigurationDto {
     { message: 'Weight step must be a number with max 2 decimal places' },
   )
   @Min(0.1, { message: 'Weight step must be at least 0.1 kg' })
-  weight_step_kg: number; // e.g., 0.5 for INSIDE_DHAKA, 2.0 for SUB_DHAKA, 1.0 for OUTSIDE_DHAKA
+  weight_step_kg: number; // e.g., 0.5 for INSIDE_DHAKA, 1.0 for SUB_DHAKA, 1.0 for OUTSIDE_DHAKA
 
   // ===== COD CHARGE =====
   @IsNumber(

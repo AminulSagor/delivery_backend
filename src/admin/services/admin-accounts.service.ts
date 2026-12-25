@@ -34,12 +34,7 @@ import { AdminFinanceAnalyticsQueryDto } from '../dto/admin-finance-analytics-qu
 import { Parcel, ParcelStatus } from '../../parcels/entities/parcel.entity';
 import { HubExpense } from '../../hubs/entities/hub-expense.entity';
 import { TransferRecordStatus } from '../../common/enums/transfer-record-status.enum';
-import {
-  FinanceReferenceType,
-  FinanceTransactionType,
-} from '../../common/enums/finance-transaction-type.enum';
-import { MerchantFinance } from '../../merchant-finance/entities/merchant-finance.entity';
-import { MerchantFinanceTransaction } from '../../merchant-finance/entities/merchant-finance-transaction.entity';
+import { MerchantFinanceService } from '../../merchant-finance/merchant-finance.service';
 
 const MOBILE_PROVIDERS = [AccountProviderType.BKASH, AccountProviderType.NAGAD];
 
@@ -56,11 +51,8 @@ export class AdminAccountsService {
     private parcelRepo: Repository<Parcel>,
     @InjectRepository(HubExpense)
     private hubExpenseRepo: Repository<HubExpense>,
-    @InjectRepository(MerchantFinance)
-    private merchantFinanceRepo: Repository<MerchantFinance>,
-    @InjectRepository(MerchantFinanceTransaction)
-    private merchantFinanceTransactionRepo: Repository<MerchantFinanceTransaction>,
     private dataSource: DataSource,
+    private merchantFinanceService: MerchantFinanceService,
   ) {}
 
   // ===== CRUD OPERATIONS =====
@@ -964,25 +956,11 @@ export class AdminAccountsService {
 
     const netProfit = totalRevenue - totalExpenses;
 
-    const merchantPaymentRow = await this.merchantFinanceTransactionRepo
-      .createQueryBuilder('txn')
-      .select('COALESCE(SUM(txn.amount), 0)', 'total')
-      .where('txn.reference_type = :refType', {
-        refType: FinanceReferenceType.INVOICE_PAID,
-      })
-      .andWhere('txn.transaction_type = :type', {
-        type: FinanceTransactionType.DEBIT,
-      })
-      .andWhere('txn.created_at BETWEEN :start AND :end', { start, end })
-      .getRawOne();
+    const merchantPayment =
+      await this.merchantFinanceService.getTotalPaidToMerchants(start, end);
 
-    const pendingPaymentRow = await this.merchantFinanceRepo
-      .createQueryBuilder('finance')
-      .select(
-        'COALESCE(SUM(finance.pending_balance + finance.invoiced_balance + finance.processing_balance), 0)',
-        'total',
-      )
-      .getRawOne();
+    const pendingPayment =
+      await this.merchantFinanceService.getTotalPendingPayment();
 
     const liquidityRow = await this.accountRepo
       .createQueryBuilder('account')
@@ -1168,10 +1146,8 @@ export class AdminAccountsService {
         total_expenses: this.roundMoney(totalExpenses),
         net_profit: this.roundMoney(netProfit),
         collected_amount: this.roundMoney(Number(collectedRow?.total || 0)),
-        merchant_payment: this.roundMoney(
-          Number(merchantPaymentRow?.total || 0),
-        ),
-        pending_payment: this.roundMoney(Number(pendingPaymentRow?.total || 0)),
+        merchant_payment: merchantPayment,
+        pending_payment: pendingPayment,
       },
       revenue_sources: [
         {

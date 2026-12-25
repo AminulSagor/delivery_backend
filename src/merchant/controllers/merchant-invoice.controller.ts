@@ -128,16 +128,25 @@ export class MerchantInvoiceController {
     };
   }
 
-  // Register the export before the generic invoice/parcel route below.
+  /**
+   * Download an invoice's parcels as Excel. Merchants can only export their own.
+   * GET /merchant-invoices/:id/export
+   */
   @Get(':id/export')
-  @Roles(UserRole.ADMIN)
+  @Roles(UserRole.MERCHANT, UserRole.ADMIN)
   @HttpCode(HttpStatus.OK)
   async exportInvoiceParcels(
     @Param('id', ParseUUIDPipe) id: string,
+    @Req() req: any,
     @Res() res: Response,
   ) {
     const { buffer, invoiceNo } =
-      await this.merchantInvoiceService.exportInvoiceParcels(id);
+      await this.merchantInvoiceService.exportInvoiceParcels(
+        id,
+        req.user.role === UserRole.ADMIN
+          ? undefined
+          : (req.user.merchantId ?? null),
+      );
     const safeInvoiceNo = (invoiceNo || id).replace(/[^a-zA-Z0-9_-]/g, '-');
 
     res.setHeader(
@@ -151,64 +160,6 @@ export class MerchantInvoiceController {
     res.setHeader('Content-Length', buffer.length);
     res.setHeader('Cache-Control', 'private, no-store');
     res.send(buffer);
-  }
-
-  /**
-   * Get a single parcel from an invoice with detailed financial breakdown.
-   * GET /merchant-invoices/:id/:parcelId
-   */
-  @Get(':id/:parcelId')
-  @Roles(UserRole.MERCHANT, UserRole.ADMIN)
-  @HttpCode(HttpStatus.OK)
-  async getInvoiceParcelDetails(
-    @Param('id', ParseUUIDPipe) id: string,
-    @Param('parcelId', ParseUUIDPipe) parcelId: string,
-    @Req() req: any,
-  ) {
-    if (this.shouldUseMerchantMockData(req)) {
-      const details = this.buildMockInvoiceDetails(id, {}, req.user.userId);
-      const parcel = details.parcels.find(
-        (item: any) => item.parcel_info.parcel_id === parcelId,
-      );
-
-      if (!parcel) {
-        return {
-          success: false,
-          message: 'Parcel not found in this invoice',
-        };
-      }
-
-      return {
-        success: true,
-        data: parcel,
-        message: 'Invoice parcel details retrieved successfully',
-      };
-    }
-
-    const parcel = await this.merchantInvoiceService.getInvoiceParcelDetails(
-      id,
-      parcelId,
-    );
-
-    const invoice = await this.merchantInvoiceService.getInvoiceDetails(id, {
-      page: 1,
-      limit: 1,
-    });
-
-    if (req.user.role === UserRole.MERCHANT) {
-      if (invoice.invoice.merchant_id !== req.user.userId) {
-        return {
-          success: false,
-          message: 'Unauthorized access to this invoice',
-        };
-      }
-    }
-
-    return {
-      success: true,
-      data: parcel,
-      message: 'Invoice parcel details retrieved successfully',
-    };
   }
 
   /**
@@ -632,10 +583,7 @@ export class MerchantInvoiceController {
     }
 
     if (req.user.role === UserRole.MERCHANT) {
-      if (!req.user.merchantId) {
-        throw new ForbiddenException('Merchant profile is required to view invoices');
-      }
-      query = { ...query, merchant_id: req.user.merchantId };
+      query = { ...query, merchant_id: this.requireMerchantId(req) };
     }
 
     const { invoices, total } =
@@ -669,7 +617,7 @@ export class MerchantInvoiceController {
   ) {
     // If merchant role, always scope to their own invoices
     if (req.user.role === UserRole.MERCHANT) {
-      query.merchant_id = req.user.userId;
+      query.merchant_id = this.requireMerchantId(req);
     }
 
     const normalizedSortOrder = (query.sort_order || 'DESC').toUpperCase();
@@ -723,7 +671,7 @@ export class MerchantInvoiceController {
     @Req() req: any,
   ) {
     if (req.user.role === UserRole.MERCHANT) {
-      query.merchant_id = req.user.userId;
+      query.merchant_id = this.requireMerchantId(req);
     }
 
     if (this.shouldUseMerchantMockData(req)) {
@@ -774,7 +722,7 @@ export class MerchantInvoiceController {
 
       if (
         req.user.role === UserRole.MERCHANT &&
-        details?.merchant?.id !== req.user.userId
+        details?.merchant?.id !== req.user.merchantId
       ) {
         return {
           success: false,
@@ -867,7 +815,7 @@ export class MerchantInvoiceController {
 
     // If merchant, verify they own this invoice
     if (req.user.role === UserRole.MERCHANT) {
-      if (details.merchant.id !== req.user.userId) {
+      if (details.merchant.id !== req.user.merchantId) {
         throw new ForbiddenException('Unauthorized access to this invoice');
       }
     }
@@ -921,6 +869,67 @@ export class MerchantInvoiceController {
   }
 
   /**
+   * Get a single parcel from an invoice with detailed financial breakdown.
+   * GET /merchant-invoices/:id/:parcelId
+   *
+   * Keep this after every other two-segment GET route (:id/print, export/pending,
+   * admin/payment-summary); declared earlier, it would capture their URLs.
+   */
+  @Get(':id/:parcelId')
+  @Roles(UserRole.MERCHANT, UserRole.ADMIN)
+  @HttpCode(HttpStatus.OK)
+  async getInvoiceParcelDetails(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('parcelId', ParseUUIDPipe) parcelId: string,
+    @Req() req: any,
+  ) {
+    if (this.shouldUseMerchantMockData(req)) {
+      const details = this.buildMockInvoiceDetails(id, {}, req.user.userId);
+      const parcel = details.parcels.find(
+        (item: any) => item.parcel_info.parcel_id === parcelId,
+      );
+
+      if (!parcel) {
+        return {
+          success: false,
+          message: 'Parcel not found in this invoice',
+        };
+      }
+
+      return {
+        success: true,
+        data: parcel,
+        message: 'Invoice parcel details retrieved successfully',
+      };
+    }
+
+    const parcel = await this.merchantInvoiceService.getInvoiceParcelDetails(
+      id,
+      parcelId,
+    );
+
+    const invoice = await this.merchantInvoiceService.getInvoiceDetails(id, {
+      page: 1,
+      limit: 1,
+    });
+
+    if (req.user.role === UserRole.MERCHANT) {
+      if (invoice.merchant.id !== req.user.merchantId) {
+        return {
+          success: false,
+          message: 'Unauthorized access to this invoice',
+        };
+      }
+    }
+
+    return {
+      success: true,
+      data: parcel,
+      message: 'Invoice parcel details retrieved successfully',
+    };
+  }
+
+  /**
    * Update invoice status (Admin only)
    * PATCH /merchant-invoices/:id/status
    */
@@ -966,6 +975,17 @@ export class MerchantInvoiceController {
       data: { invoice },
       message: 'Invoice marked as paid successfully',
     };
+  }
+
+  // Invoices store the merchant profile ID. Without one, an unset filter would
+  // return every merchant's invoices.
+  private requireMerchantId(req: any): string {
+    if (!req.user.merchantId) {
+      throw new ForbiddenException(
+        'Merchant profile is required to view invoices',
+      );
+    }
+    return req.user.merchantId;
   }
 
   private shouldUseMerchantMockData(req: any): boolean {

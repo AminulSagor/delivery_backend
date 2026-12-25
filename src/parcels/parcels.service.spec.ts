@@ -3,17 +3,68 @@ import { HubConfirmationStatus, Parcel, ParcelStatus } from './entities/parcel.e
 import { UserRole } from '../common/enums/user-role.enum';
 import { StoreStatus } from '../stores/entities/store.entity';
 import { ForbiddenException } from '@nestjs/common';
-import { Between, FindManyOptions, In } from 'typeorm';
+import { Between, FindManyOptions, In, IsNull } from 'typeorm';
 
 describe('ParcelsService merchant lifetime summary', () => {
-  it('uses collected COD for partial deliveries and totals COD for the parcels counted as returns', async () => {
+  it('counts hub-received parcels, with collected COD for partial deliveries', async () => {
+    const received_at = new Date('2026-12-02T00:00:00.000Z');
     const parcels = [
-      { id: 'partial', status: ParcelStatus.PARTIAL_DELIVERY, cod_amount: 4950, cod_collected_amount: 2000 },
-      { id: 'no-collection', status: ParcelStatus.PARTIAL_DELIVERY, cod_amount: 1200, cod_collected_amount: null },
-      { id: 'pending-return', status: ParcelStatus.RETURNED_TO_HUB, cod_amount: 4160, cod_collected_amount: 0 },
-      { id: 'returned', status: ParcelStatus.RETURN_TO_MERCHANT, cod_amount: 650, cod_collected_amount: 0 },
-      { id: 'paid-return', status: ParcelStatus.PAID_RETURN, cod_amount: 1000, cod_collected_amount: 100 },
-      { id: 'delivered', status: ParcelStatus.DELIVERED, cod_amount: 3210, cod_collected_amount: 3210 },
+      { id: 'partial', status: ParcelStatus.PARTIAL_DELIVERY, cod_amount: 4950, cod_collected_amount: 2000, received_at },
+      { id: 'no-collection', status: ParcelStatus.PARTIAL_DELIVERY, cod_amount: 1200, cod_collected_amount: null, received_at },
+      { id: 'pending-return', status: ParcelStatus.RETURNED_TO_HUB, cod_amount: 4160, cod_collected_amount: 0, received_at },
+      { id: 'returned', status: ParcelStatus.RETURN_TO_MERCHANT, cod_amount: 650, cod_collected_amount: 0, received_at },
+      { id: 'paid-return', status: ParcelStatus.PAID_RETURN, cod_amount: 1000, cod_collected_amount: 100, received_at },
+      { id: 'delivered', status: ParcelStatus.DELIVERED, cod_amount: 3210, cod_collected_amount: 3210, received_at },
+      { id: 'in-hub', status: ParcelStatus.IN_HUB, cod_amount: 700, cod_collected_amount: 0, received_at },
+      // Not received by a hub yet, and a linked return parcel created in the hub.
+      { id: 'new', status: ParcelStatus.PENDING, cod_amount: 9999, cod_collected_amount: 0, received_at: null },
+      { id: 'linked-return', status: ParcelStatus.IN_HUB, cod_amount: 0, cod_collected_amount: 0, received_at: null },
+    ];
+    const find = jest.fn(async ({ where, select }: FindManyOptions<Parcel>) => {
+      const conditions = Array.isArray(where) ? where : [where];
+      return parcels
+        .filter((parcel) => conditions.some((condition) => {
+          const status = condition?.status as any;
+          const statuses = status?.value ?? (status ? [status] : [parcel.status]);
+          return statuses.includes(parcel.status) && (!condition?.received_at || parcel.received_at !== null);
+        }))
+        .map((parcel) =>
+          Object.fromEntries(
+            (select as (keyof (typeof parcels)[number])[]).map((field) => [field, parcel[field]]),
+          ),
+        );
+    });
+    const service = Object.create(ParcelsService.prototype) as ParcelsService;
+    Object.assign(service, { parcelRepository: { find } });
+
+    const summary = await service.getLifetimeSummary('merchant', '2026-12-01', '2026-12-13');
+
+    expect(summary.partially_delivered).toEqual({ count: 2, amount: 2000 });
+    expect(summary.total_parcel).toEqual({ count: 7, amount: 15870 });
+    expect(summary.pending_delivery).toEqual({ count: 1, amount: 700 });
+    expect(summary.return_percentage).toBe(42.86);
+    expect(summary.return_amount).toBe(5810);
+    expect(find).toHaveBeenCalledWith({
+      where: {
+        merchant_id: 'merchant',
+        status: ParcelStatus.PARTIAL_DELIVERY,
+        created_at: Between(
+          new Date('2026-12-01T00:00:00.000Z'),
+          new Date('2026-12-13T23:59:59.999Z'),
+        ),
+      },
+      select: ['id', 'cod_collected_amount'],
+    });
+  });
+});
+
+describe('ParcelsService merchant today summary', () => {
+  it('uses collected COD for partial deliveries in the delivered card and the total', async () => {
+    // TypeORM returns decimal columns as strings.
+    const parcels = [
+      { id: 'partial', status: ParcelStatus.PARTIAL_DELIVERY, cod_amount: '2530.00', cod_collected_amount: '2000.00' },
+      { id: 'delivered', status: ParcelStatus.DELIVERED, cod_amount: '1000.00', cod_collected_amount: '1000.00' },
+      { id: 'new', status: ParcelStatus.PENDING, cod_amount: '500.00', cod_collected_amount: '0.00' },
     ];
     const find = jest.fn(async ({ where, select }: FindManyOptions<Parcel>) => {
       const conditions = Array.isArray(where) ? where : [where];
@@ -28,23 +79,11 @@ describe('ParcelsService merchant lifetime summary', () => {
     const service = Object.create(ParcelsService.prototype) as ParcelsService;
     Object.assign(service, { parcelRepository: { find } });
 
-    const summary = await service.getLifetimeSummary('merchant', '2026-12-01', '2026-12-13');
+    const { summary, total } = await service.getTodaySummary('merchant', '2026-12-20');
 
-    expect(summary.partially_delivered).toEqual({ count: 2, amount: 2000 });
-    expect(summary.total_parcel).toEqual({ count: 6, amount: 15170 });
-    expect(summary.return_percentage).toBe(50);
-    expect(summary.return_amount).toBe(5810);
-    expect(find).toHaveBeenCalledWith({
-      where: {
-        merchant_id: 'merchant',
-        status: ParcelStatus.PARTIAL_DELIVERY,
-        created_at: Between(
-          new Date('2026-12-01T00:00:00.000Z'),
-          new Date('2026-12-13T23:59:59.999Z'),
-        ),
-      },
-      select: ['id', 'cod_collected_amount'],
-    });
+    expect(summary.delivered).toEqual({ count: 2, amount: 3000 });
+    expect(summary.new_parcels).toEqual({ count: 1, amount: 500 });
+    expect(total).toEqual({ count: 3, amount: 3500 });
   });
 });
 
@@ -79,6 +118,19 @@ describe('ParcelsService rider delivery queues', () => {
       assigned_rider_id: 'rider',
       status: In([ParcelStatus.ASSIGNED_TO_RIDER, ParcelStatus.OUT_FOR_DELIVERY]),
       is_return_parcel: false,
+    });
+  });
+
+  it('drops a delivery from Completed once the hub has collected its cash', async () => {
+    const service = Object.create(ParcelsService.prototype) as ParcelsService;
+    const find = jest.fn().mockResolvedValue([]);
+    Object.assign(service, { parcelRepository: { find } });
+
+    await service.getRiderDeliveries('rider', 'completed');
+
+    expect(find.mock.calls[0][0].where).toMatchObject({
+      rider_action_rider_id: 'rider',
+      cod_cleared_at: IsNull(),
     });
   });
 });

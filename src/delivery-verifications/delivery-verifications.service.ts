@@ -936,6 +936,8 @@ export class DeliveryVerificationsService implements OnModuleInit {
       data: pending.map((item) => ({
         verification_id: item.id,
         parcel_id: item.parcel_id,
+        parcel_tx_id: item.parcel?.parcel_tx_id ?? null,
+        merchant_order_id: item.parcel?.merchant_order_id ?? null,
         tracking_number: item.parcel?.tracking_number,
         rider_id: item.rider_id,
         rider_name: item.rider?.user?.full_name || null,

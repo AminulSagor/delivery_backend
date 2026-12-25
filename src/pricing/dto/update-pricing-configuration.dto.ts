@@ -12,7 +12,7 @@ import { PricingZone } from '../../common/enums/pricing-zone.enum';
  * DTO for updating pricing configuration
  * All fields are optional - only provided fields will be updated
  *
- * NOTE: free_weight_kg (0.5 kg) and charge_per_step (10/20 BDT) are FIXED
+ * NOTE: free_weight_kg (0.5/1 kg) and charge_per_step (10/20 BDT) are FIXED
  */
 export class UpdatePricingConfigurationDto {
   @IsEnum(PricingZone, {
