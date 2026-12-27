@@ -93,6 +93,12 @@ export class Rider {
   @Column({ type: 'varchar', length: 255, nullable: true })
   bank_branch: string | null;
 
+  @Column({ type: 'varchar', length: 255, nullable: true })
+  bank_account_holder_name: string | null;
+
+  @Column({ type: 'varchar', length: 9, nullable: true })
+  bank_routing_number: string | null;
+
   // Documents
   @Column({ type: 'varchar', length: 500, nullable: true })
   nid_front_photo: string;

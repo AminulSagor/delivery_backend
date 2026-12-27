@@ -19,12 +19,17 @@ import { Merchant } from '../entities/merchant.entity';
 import { User } from '../../users/entities/user.entity';
 import { MerchantPayoutMethod } from '../entities/merchant-payout-method.entity';
 import { FinancialStatus } from '../../common/enums/financial-status.enum';
+import { PayoutMethodStatus } from '../../common/enums/payout-method-status.enum';
+import { PayoutMethodType } from '../../common/enums/payout-method-type.enum';
 import { InvoiceCalculationService } from './invoice-calculation.service';
 import { GenerateInvoiceDto } from '../dto/generate-invoice.dto';
-import { PayInvoiceDto } from '../dto/pay-invoice.dto';
+import { ExportEblInvoicesDto, PayInvoiceDto } from '../dto/pay-invoice.dto';
 import { InvoiceQueryDto } from '../dto/invoice-query.dto';
 import { MerchantFinanceService } from '../../merchant-finance/merchant-finance.service';
 import * as ExcelJS from 'exceljs';
+import { AdminAccount } from '../../admin/entities/admin-account.entity';
+import { AdminAccountStatement } from '../../admin/entities/admin-account-statement.entity';
+import { AccountProviderType, AccountReferenceType, AccountTransactionType } from '../../common/enums/account-type.enum';
 
 const invoiceReferenceCondition =
   '(invoice.id::text = LOWER(:invoiceId) OR UPPER(invoice.invoice_no) = UPPER(:invoiceId))';
@@ -357,9 +362,11 @@ export class MerchantInvoiceService {
       }
 
       const merchantProfile = await manager.findOneBy(Merchant, { id: merchantId });
+      if (!merchantProfile) throw new NotFoundException('Merchant not found');
       const defaultPayoutMethod = await manager.findOneBy(MerchantPayoutMethod, {
         merchant_id: merchantId,
         is_default: true,
+        status: PayoutMethodStatus.VERIFIED,
       });
       const totals = this.invoiceCalculationService.calculateInvoiceTotals(parcels);
 
@@ -372,7 +379,7 @@ export class MerchantInvoiceService {
         invoice_no: invoiceNo,
         transaction_id: transactionId,
         merchant_id: merchantId,
-        merchant_profile_id: merchantProfile?.id || null,
+        merchant_profile_id: merchantProfile.id,
         payout_method_id: defaultPayoutMethod?.id || null,
         total_parcels: totals.total_parcels,
         delivered_count: totals.delivered_count,
@@ -402,23 +409,10 @@ export class MerchantInvoiceService {
         },
       );
 
+      await this.merchantFinanceService.syncInvoiceBalances(
+        merchantId, merchantProfile.user_id, manager,
+      );
       await queryRunner.commitTransaction();
-
-      // Update merchant finance - move from pending to invoiced
-      try {
-        if (totals.payable_amount !== 0) {
-          await this.merchantFinanceService.moveToInvoiced(
-            merchantId,
-            totals.payable_amount,
-            savedInvoice.id,
-            invoiceNo,
-          );
-        }
-      } catch (financeError) {
-        this.logger.warn(
-          `Failed to update merchant finance for invoice ${invoiceNo}: ${financeError.message}`,
-        );
-      }
 
       this.logger.log(
         `Invoice ${invoiceNo} (${transactionId}) generated for merchant ${merchantId} with ${totals.total_parcels} parcels`,
@@ -449,6 +443,7 @@ export class MerchantInvoiceService {
     const {
       merchant_id,
       invoice_status,
+      search,
       fromDate,
       toDate,
       page = 1,
@@ -472,6 +467,13 @@ export class MerchantInvoiceService {
       queryBuilder.andWhere('invoice.invoice_status = :invoice_status', {
         invoice_status,
       });
+    }
+
+    if (search?.trim()) {
+      queryBuilder.andWhere(
+        '(invoice.invoice_no ILIKE :search OR "user".full_name ILIKE :search OR "user".phone ILIKE :search)',
+        { search: '%' + search.trim() + '%' },
+      );
     }
 
     if (fromDate) {
@@ -1415,92 +1417,101 @@ export class MerchantInvoiceService {
     adminUserId: string,
     dto: PayInvoiceDto,
   ): Promise<MerchantInvoice> {
-    const invoice = await this.merchantInvoiceRepository.findOne({
-      where: { id: invoiceId },
-    });
+    const [invoice] = await this.markInvoicesAsPaid([invoiceId], adminUserId, dto);
+    return invoice;
+  }
 
-    if (!invoice) {
-      throw new NotFoundException('Invoice not found');
-    }
-
-    if (invoice.invoice_status === InvoiceStatus.PAID) {
-      throw new BadRequestException('Invoice is already paid');
-    }
-
-    // Start transaction
-    const queryRunner =
-      this.parcelRepository.manager.connection.createQueryRunner();
-    await queryRunner.connect();
-    await queryRunner.startTransaction();
-
-    try {
-      // Update invoice status
-      invoice.invoice_status = InvoiceStatus.PAID;
-      invoice.paid_at = new Date();
-      invoice.paid_by = adminUserId;
-      invoice.payment_reference = dto.payment_reference || null;
-      invoice.notes = dto.notes || null;
-
-      await queryRunner.manager.save(MerchantInvoice, invoice);
-
-      // Get all parcels in this invoice
-      const parcels = await queryRunner.manager.find(Parcel, {
-        where: { invoice_id: invoiceId },
+  async markInvoicesAsPaid(
+    invoiceIds: string[],
+    adminUserId: string,
+    dto: PayInvoiceDto,
+  ): Promise<MerchantInvoice[]> {
+    return this.merchantInvoiceRepository.manager.transaction(async (manager) => {
+      const account = await manager.findOne(AdminAccount, {
+        where: { id: dto.account_id },
+        lock: { mode: 'pessimistic_write' },
       });
+      if (!account || !account.is_active) {
+        throw new BadRequestException('Select an active payment account');
+      }
 
-      // Mark each parcel as paid
-      for (const parcel of parcels) {
-        const payableAmount =
-          this.invoiceCalculationService.calculateParcelPayable(parcel);
+      const invoices = await manager.createQueryBuilder(MerchantInvoice, 'invoice')
+        .where('invoice.id IN (:...invoiceIds)', { invoiceIds })
+        .orderBy('invoice.merchant_id', 'ASC')
+        .addOrderBy('invoice.id', 'ASC')
+        .setLock('pessimistic_write')
+        .getMany();
+      if (invoices.length !== invoiceIds.length) {
+        throw new NotFoundException('One or more invoices were not found');
+      }
+      if (invoices.some((invoice) => invoice.invoice_status === InvoiceStatus.PAID)) {
+        throw new BadRequestException('One or more invoices are already paid');
+      }
 
-        await queryRunner.manager.update(
-          Parcel,
-          { id: parcel.id },
-          {
+      const invoiceAmounts = invoices.map((invoice) => ({
+        invoice,
+        cents: Math.round(Number(invoice.payable_amount) * 100),
+      }));
+      if (invoiceAmounts.some(({ cents }) => !Number.isSafeInteger(cents) || cents <= 0)) {
+        throw new BadRequestException('Only invoices with a positive payable amount can be paid');
+      }
+
+      const totalCents = invoiceAmounts.reduce((sum, { cents }) => sum + cents, 0);
+      let balanceCents = Math.round(Number(account.current_balance) * 100);
+      if (!Number.isSafeInteger(balanceCents) || balanceCents < totalCents) {
+        throw new BadRequestException('Insufficient funds in the payment account');
+      }
+
+      const paidAt = new Date();
+      const merchantProfiles = await manager.find(Merchant, {
+        where: { id: In([...new Set(invoices.map((invoice) => invoice.merchant_id))]) },
+        select: { id: true, user_id: true },
+      });
+      const merchantUsers = new Map(merchantProfiles.map((merchant) => [merchant.id, merchant.user_id]));
+      for (const { invoice, cents } of invoiceAmounts) {
+        const merchantUserId = merchantUsers.get(invoice.merchant_id);
+        if (!merchantUserId) throw new NotFoundException('Invoice merchant not found');
+        const balanceBefore = balanceCents / 100;
+        balanceCents -= cents;
+        await manager.save(AdminAccountStatement, {
+          account_id: account.id,
+          type: AccountTransactionType.DEBIT,
+          debit_amount: cents / 100,
+          credit_amount: 0,
+          balance_before: balanceBefore,
+          balance_after: balanceCents / 100,
+          description: 'Merchant invoice payment ' + invoice.invoice_no,
+          reference_type: AccountReferenceType.MERCHANT_PAYOUT,
+          reference_id: invoice.id,
+          created_by_id: adminUserId,
+        });
+
+        invoice.invoice_status = InvoiceStatus.PAID;
+        invoice.paid_at = paidAt;
+        invoice.paid_by = adminUserId;
+        invoice.payment_reference = dto.payment_reference || null;
+        invoice.notes = dto.notes || null;
+        await manager.save(MerchantInvoice, invoice);
+
+        const parcels = await manager.find(Parcel, { where: { invoice_id: invoice.id } });
+        for (const parcel of parcels) {
+          await manager.update(Parcel, parcel.id, {
             paid_to_merchant: true,
-            paid_to_merchant_at: new Date(),
-            paid_amount: payableAmount,
+            paid_to_merchant_at: paidAt,
+            paid_amount: this.invoiceCalculationService.calculateParcelPayable(parcel),
             financial_status: FinancialStatus.PAID,
-          },
-        );
-      }
-
-      await queryRunner.commitTransaction();
-
-      // Record payment in merchant finance only when there is a payable balance.
-      try {
-        const payableAmount = Number(invoice.payable_amount);
-        if (payableAmount !== 0) {
-          await this.merchantFinanceService.recordInvoicePayment(
-            invoice.merchant_id,
-            payableAmount,
-            invoice.id,
-            invoice.invoice_no,
-            dto.payment_reference || null,
-            adminUserId,
-          );
+          });
         }
-      } catch (financeError) {
-        this.logger.warn(
-          `Failed to record payment in merchant finance for invoice ${invoice.invoice_no}: ${financeError.message}`,
+
+        await this.merchantFinanceService.recordInvoicePayment(
+          invoice, merchantUserId, cents / 100, adminUserId, manager,
         );
       }
 
-      this.logger.log(
-        `Invoice ${invoice.invoice_no} marked as paid by admin ${adminUserId}`,
-      );
-
-      return invoice;
-    } catch (error) {
-      await queryRunner.rollbackTransaction();
-      this.logger.error(
-        `Failed to mark invoice as paid: ${error.message}`,
-        error.stack,
-      );
-      throw error;
-    } finally {
-      await queryRunner.release();
-    }
+      account.current_balance = balanceCents / 100;
+      await manager.save(AdminAccount, account);
+      return invoices;
+    });
   }
 
   /**
@@ -1510,58 +1521,77 @@ export class MerchantInvoiceService {
     invoiceId: string,
     status: InvoiceStatus,
   ): Promise<MerchantInvoice> {
-    const invoice = await this.merchantInvoiceRepository.findOne({
-      where: { id: invoiceId },
-    });
-
-    if (!invoice) {
-      throw new NotFoundException('Invoice not found');
+    if (status === InvoiceStatus.PAID) {
+      throw new BadRequestException('Record invoice payment with a payment account to mark it paid');
     }
-
-    if (invoice.invoice_status === InvoiceStatus.PAID) {
-      throw new BadRequestException('Cannot change status of paid invoice');
-    }
-
-    const oldStatus = invoice.invoice_status;
-    invoice.invoice_status = status;
-    await this.merchantInvoiceRepository.save(invoice);
-
-    // Update merchant finance based on status change
-    try {
-      const amount = Number(invoice.payable_amount);
-
-      if (
-        oldStatus === InvoiceStatus.UNPAID &&
-        status === InvoiceStatus.PROCESSING
-      ) {
-        // Moving from UNPAID to PROCESSING
-        await this.merchantFinanceService.moveToProcessing(
-          invoice.merchant_id,
-          amount,
-          invoice.id,
-        );
-      } else if (
-        oldStatus === InvoiceStatus.PROCESSING &&
-        status === InvoiceStatus.UNPAID
-      ) {
-        // Moving back from PROCESSING to UNPAID
-        await this.merchantFinanceService.moveBackToInvoiced(
-          invoice.merchant_id,
-          amount,
-          invoice.id,
-        );
+    return this.merchantInvoiceRepository.manager.transaction(async (manager) => {
+      const invoice = await manager.findOne(MerchantInvoice, {
+        where: { id: invoiceId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!invoice) throw new NotFoundException('Invoice not found');
+      if (invoice.invoice_status === InvoiceStatus.PAID) {
+        throw new BadRequestException('Cannot change status of paid invoice');
       }
-    } catch (financeError) {
-      this.logger.warn(
-        `Failed to update merchant finance for status change: ${financeError.message}`,
-      );
+      if (status === invoice.invoice_status) return invoice;
+      const merchant = await manager.findOneByOrFail(Merchant, { id: invoice.merchant_id });
+      invoice.invoice_status = status;
+      const saved = await manager.save(MerchantInvoice, invoice);
+      await this.merchantFinanceService.syncInvoiceBalances(invoice.merchant_id, merchant.user_id, manager);
+      return saved;
+    });
+  }
+
+  async exportEblInvoiceWorksheet(dto: ExportEblInvoicesDto): Promise<Buffer> {
+    const batch = dto.batch_no.trim();
+    const transactionType = dto.transaction_type.trim();
+    if (!batch || !transactionType) {
+      throw new BadRequestException('Enter a batch number and transaction type');
     }
-
-    this.logger.log(
-      `Invoice ${invoice.invoice_no} status changed to ${status}`,
-    );
-
-    return invoice;
+    const [account, invoices] = await Promise.all([
+      this.merchantInvoiceRepository.manager.findOneBy(AdminAccount, {
+        id: dto.account_id,
+        is_active: true,
+        provider_type: AccountProviderType.BANK,
+      }),
+      this.merchantInvoiceRepository.find({
+        where: { id: In(dto.invoice_ids) },
+        relations: { payoutMethod: true, merchant: { user: true } },
+        order: { invoice_no: 'ASC' },
+      }),
+    ]);
+    if (!account?.account_number) throw new BadRequestException('Select an active bank account');
+    if (invoices.length !== dto.invoice_ids.length) throw new NotFoundException('One or more invoices were not found');
+    const workbook = new ExcelJS.Workbook();
+    const sheet = workbook.addWorksheet('Payments');
+    const headers = [
+      'Debit Account No', 'Email / Voucher No', 'Batch No', 'Beneficiary Name',
+      'Credit Account/Card No', 'Txn Type', 'Bank Name', 'Routing No', 'Pay Amount',
+      'Remarks', 'Merchant Name',
+    ];
+    sheet.addRow(headers);
+    for (const invoice of invoices) {
+      const method = invoice.payoutMethod;
+      const amount = Number(invoice.payable_amount);
+      const name = invoice.merchant?.user?.full_name?.trim();
+      if (invoice.invoice_status === InvoiceStatus.PAID || !Number.isFinite(amount) || amount <= 0) {
+        throw new BadRequestException(`${invoice.invoice_no} does not have a positive pending payment`);
+      }
+      if (!name || method?.status !== PayoutMethodStatus.VERIFIED ||
+        method.method_type !== PayoutMethodType.BANK_ACCOUNT || method.merchant_id !== invoice.merchant_id ||
+        !method.account_holder_name?.trim() || !method.account_number?.trim() || !method.bank_name?.trim() ||
+        !/^\d{9}$/.test(method.routing_number ?? '')) {
+        throw new BadRequestException(`${invoice.invoice_no} requires complete verified bank payout details`);
+      }
+      sheet.addRow([
+        account.account_number, invoice.invoice_no, batch, method.account_holder_name,
+        method.account_number, transactionType, method.bank_name, method.routing_number,
+        amount, `Invoice ${invoice.invoice_no}`, name,
+      ]);
+    }
+    sheet.columns.forEach((column) => { column.width = 25; });
+    sheet.getColumn(9).numFmt = '0.00';
+    return Buffer.from(await workbook.xlsx.writeBuffer());
   }
 
   /**
@@ -1608,11 +1638,12 @@ export class MerchantInvoiceService {
       { header: 'Discount', key: 'discount', width: 16 },
       { header: 'Total Charge', key: 'total', width: 18 },
       { header: 'Payable Amount', key: 'payable', width: 21 },
+      { header: 'Parcel Status', key: 'status', width: 24 },
     ];
-    sheet.autoFilter = 'A1:M1';
+    sheet.autoFilter = 'A1:N1';
     sheet.getColumn('phone').numFmt = '@';
     sheet.getColumn('address').alignment = { wrapText: true, vertical: 'top' };
-    sheet.columns.slice(4).forEach((column) => {
+    sheet.columns.slice(4, -1).forEach((column) => {
       column.numFmt = '"৳ "#,##0.00;-"৳ "#,##0.00';
     });
     const header = sheet.getRow(1);
@@ -1658,6 +1689,7 @@ export class MerchantInvoiceService {
         discount: Number(discount.toFixed(2)),
         total: Number((billedDelivery + returnCharge).toFixed(2)),
         payable: Number(amounts.net_payable.toFixed(2)),
+        status: parcel.status,
       });
     }
 

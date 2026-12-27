@@ -615,6 +615,7 @@ export class StoresService {
     limit: number = 10,
     search?: string,
     status?: string,
+    advancePaymentEnabled = false,
   ): Promise<{ data: any[]; total: number }> {
     const skip = (page - 1) * limit;
 
@@ -632,9 +633,13 @@ export class StoresService {
       query.andWhere('store.status = :status', { status });
     }
 
+    if (advancePaymentEnabled) {
+      query.andWhere('merchant.is_advance_payment_disabled = false');
+    }
+
     if (search) {
       query.andWhere(
-        '(store.business_name ILIKE :search OR store.store_code ILIKE :search OR user.full_name ILIKE :search OR user.phone ILIKE :search)',
+        '(store.business_name ILIKE :search OR store.store_code ILIKE :search OR store.id::text ILIKE :search OR store.phone_number ILIKE :search OR "user".full_name ILIKE :search OR "user".phone ILIKE :search)',
         { search: `%${search}%` },
       );
     }

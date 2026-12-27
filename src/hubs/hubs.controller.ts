@@ -51,8 +51,8 @@ import {
   DeliveryType,
   DeliveryTypeLabel,
 } from '../common/enums/delivery-type.enum';
-import { HubParcelQueryDto, HubTransferParcelQueryDto } from './dto/hub-parcel-query.dto';
-import { DeliveryOutcomeQueryDto } from './dto/delivery-outcome-query.dto';
+import { HubParcelAssignmentQueryDto, HubParcelQueryDto, HubTransferParcelQueryDto } from './dto/hub-parcel-query.dto';
+import { DeliveryOutcomeQueryDto, ParcelHistoryQueryDto } from './dto/delivery-outcome-query.dto';
 import {
   toHubListItem,
   toHubDetail,
@@ -218,7 +218,7 @@ export class HubsController {
   @HttpCode(HttpStatus.OK)
   async getParcelHistory(
     @CurrentUser() user: any,
-    @Query() query: DeliveryOutcomeQueryDto,
+    @Query() query: ParcelHistoryQueryDto,
   ) {
     const hubId = user.role === UserRole.ADMIN ? null : user.hubId;
     if (hubId) {
@@ -232,6 +232,7 @@ export class HubsController {
         data: {
           parcels: unifiedResult.items.map(toParcelListItem),
           pagination: unifiedResult.pagination,
+          available_statuses: unifiedResult.available_statuses,
           summary: unifiedResult.summary,
         },
         message: 'Parcel history retrieved successfully',
@@ -255,6 +256,7 @@ export class HubsController {
       query.minAmount,
       query.maxAmount,
       query.deliveryType,
+      query.includeStatusOptions === 'true',
     );
 
     return {
@@ -301,6 +303,7 @@ export class HubsController {
       minAmount: query.minAmount,
       maxAmount: query.maxAmount,
       deliveryType: query.deliveryType,
+      includeStatusOptions: query.includeStatusOptions === 'true',
     });
 
     return {
@@ -683,6 +686,7 @@ export class HubsController {
         parcels: result.items.map(toParcelListItem),
         pagination: result.pagination,
         summary: result.summary,
+        available_statuses: result.available_statuses,
       },
       message: 'Parcels retrieved successfully',
     };
@@ -1219,7 +1223,7 @@ export class HubsController {
   @HttpCode(HttpStatus.OK)
   async getParcelsForAssignment(
     @CurrentUser() user: any,
-    @Query() query: HubParcelQueryDto,
+    @Query() query: HubParcelAssignmentQueryDto,
   ) {
     const { parcels, total } =
       await this.parcelsService.getParcelsForAssignment(
@@ -1238,6 +1242,7 @@ export class HubsController {
         query.minAmount,
         query.maxAmount,
         query.deliveryType,
+        query.scan,
       );
 
     return {

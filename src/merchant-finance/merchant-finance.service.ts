@@ -6,7 +6,7 @@ import {
   ForbiddenException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, DataSource, In, Between, ILike, IsNull, Not } from 'typeorm';
+import { Repository, DataSource, EntityManager, In, Between, ILike, IsNull, Not } from 'typeorm';
 import { MerchantFinance } from './entities/merchant-finance.entity';
 import { MerchantFinanceTransaction } from './entities/merchant-finance-transaction.entity';
 import { User } from '../users/entities/user.entity';
@@ -480,8 +480,8 @@ export class MerchantFinanceService {
     return merchant?.id ?? null;
   }
 
-  private completedParcelsQuery(merchantProfileId?: string) {
-    const query = this.parcelRepository
+  private completedParcelsQuery(merchantProfileId?: string, manager?: EntityManager) {
+    const query = (manager?.getRepository(Parcel) ?? this.parcelRepository)
       .createQueryBuilder('parcel')
       .where('parcel.status IN (:...completedStatuses)', {
         completedStatuses: this.completedParcelStatuses,
@@ -767,210 +767,64 @@ export class MerchantFinanceService {
   /**
    * Move balance from pending to invoiced when invoice is created
    */
-  async moveToInvoiced(
+  async syncInvoiceBalances(
     merchantId: string,
-    amount: number,
-    invoiceId: string,
-    invoiceNo: string,
-    createdBy?: string,
-  ): Promise<void> {
-    const queryRunner = this.dataSource.createQueryRunner();
-    await queryRunner.connect();
-    await queryRunner.startTransaction();
+    userId: string,
+    manager: EntityManager,
+  ): Promise<MerchantFinance> {
+    await manager.createQueryBuilder().insert().into(MerchantFinance)
+      .values({ merchant_id: userId }).orIgnore().execute();
+    const finance = await manager.findOneOrFail(MerchantFinance, {
+      where: { merchant_id: userId },
+      lock: { mode: 'pessimistic_write' },
+    });
+    const totals = await manager.createQueryBuilder(MerchantInvoice, 'invoice')
+      .select('COALESCE(SUM(invoice.payable_amount) FILTER (WHERE invoice.invoice_status = :unpaid), 0)', 'invoiced')
+      .addSelect('COALESCE(SUM(invoice.payable_amount) FILTER (WHERE invoice.invoice_status = :processing), 0)', 'processing')
+      .where('invoice.merchant_id = :merchantId', { merchantId })
+      .setParameters({ unpaid: InvoiceStatus.UNPAID, processing: InvoiceStatus.PROCESSING })
+      .getRawOne<{ invoiced: string; processing: string }>();
+    const uninvoiced = await this.completedParcelsQuery(merchantId, manager)
+      .select(`COALESCE(SUM(${this.parcelPayableSql}), 0)`, 'total')
+      .andWhere('parcel.invoice_id IS NULL')
+      .andWhere('parcel.paid_to_merchant = false')
+      .getRawOne<{ total: string }>();
 
-    try {
-      const finance = await queryRunner.manager.findOne(MerchantFinance, {
-        where: { merchant_id: merchantId },
-      });
-
-      if (!finance) {
-        throw new NotFoundException('Merchant finance record not found');
-      }
-
-      // Decrease pending, increase invoiced
-      finance.pending_balance = Number(finance.pending_balance) - amount;
-      finance.invoiced_balance = Number(finance.invoiced_balance) + amount;
-      finance.last_transaction_at = new Date();
-
-      await queryRunner.manager.save(MerchantFinance, finance);
-
-      // No transaction record needed for internal balance movement
-      // The invoice itself serves as the record
-
-      await queryRunner.commitTransaction();
-
-      this.logger.log(
-        `Moved ${amount} from pending to invoiced for merchant ${merchantId}, invoice ${invoiceNo}`,
-      );
-    } catch (error) {
-      await queryRunner.rollbackTransaction();
-      throw error;
-    } finally {
-      await queryRunner.release();
-    }
+    finance.invoiced_balance = Number(totals?.invoiced ?? 0);
+    finance.processing_balance = Number(totals?.processing ?? 0);
+    finance.pending_balance = this.roundMoney(Number(uninvoiced?.total ?? 0));
+    finance.last_transaction_at = new Date();
+    return manager.save(MerchantFinance, finance);
   }
 
-  /**
-   * Move balance from invoiced to processing when admin starts processing
-   */
-  async moveToProcessing(
-    merchantId: string,
-    amount: number,
-    invoiceId: string,
-  ): Promise<void> {
-    const queryRunner = this.dataSource.createQueryRunner();
-    await queryRunner.connect();
-    await queryRunner.startTransaction();
-
-    try {
-      const finance = await queryRunner.manager.findOne(MerchantFinance, {
-        where: { merchant_id: merchantId },
-      });
-
-      if (!finance) {
-        throw new NotFoundException('Merchant finance record not found');
-      }
-
-      // Move from invoiced to processing
-      finance.invoiced_balance = Number(finance.invoiced_balance) - amount;
-      finance.processing_balance = Number(finance.processing_balance) + amount;
-
-      await queryRunner.manager.save(MerchantFinance, finance);
-      await queryRunner.commitTransaction();
-
-      this.logger.log(
-        `Moved ${amount} from invoiced to processing for merchant ${merchantId}`,
-      );
-    } catch (error) {
-      await queryRunner.rollbackTransaction();
-      throw error;
-    } finally {
-      await queryRunner.release();
-    }
-  }
-
-  /**
-   * Move balance back from processing to invoiced (if payment cancelled)
-   */
-  async moveBackToInvoiced(
-    merchantId: string,
-    amount: number,
-    invoiceId: string,
-  ): Promise<void> {
-    const queryRunner = this.dataSource.createQueryRunner();
-    await queryRunner.connect();
-    await queryRunner.startTransaction();
-
-    try {
-      const finance = await queryRunner.manager.findOne(MerchantFinance, {
-        where: { merchant_id: merchantId },
-      });
-
-      if (!finance) {
-        throw new NotFoundException('Merchant finance record not found');
-      }
-
-      // Move back from processing to invoiced
-      finance.processing_balance = Number(finance.processing_balance) - amount;
-      finance.invoiced_balance = Number(finance.invoiced_balance) + amount;
-
-      await queryRunner.manager.save(MerchantFinance, finance);
-      await queryRunner.commitTransaction();
-
-      this.logger.log(
-        `Moved ${amount} back from processing to invoiced for merchant ${merchantId}`,
-      );
-    } catch (error) {
-      await queryRunner.rollbackTransaction();
-      throw error;
-    } finally {
-      await queryRunner.release();
-    }
-  }
-
-  /**
-   * Record invoice payment (withdrawal from merchant balance)
-   */
   async recordInvoicePayment(
-    merchantId: string,
+    invoice: MerchantInvoice,
+    userId: string,
     amount: number,
-    invoiceId: string,
-    invoiceNo: string,
-    paymentReference: string | null,
-    paidBy: string,
+    adminUserId: string,
+    manager: EntityManager,
   ): Promise<MerchantFinanceTransaction> {
-    const queryRunner = this.dataSource.createQueryRunner();
-    await queryRunner.connect();
-    await queryRunner.startTransaction();
+    const finance = await this.syncInvoiceBalances(invoice.merchant_id, userId, manager);
+    const balanceAfter = this.roundMoney(finance.processing_balance + finance.invoiced_balance);
+    finance.total_withdrawn = this.roundMoney(Number(finance.total_withdrawn) + amount);
+    finance.total_earned = this.roundMoney(Number(finance.total_earned) + amount);
+    finance.last_withdrawal_at = invoice.paid_at;
+    await manager.save(MerchantFinance, finance);
 
-    try {
-      const finance = await queryRunner.manager.findOne(MerchantFinance, {
-        where: { merchant_id: merchantId },
-      });
-
-      if (!finance) {
-        throw new NotFoundException('Merchant finance record not found');
-      }
-
-      // Get current balance before withdrawal
-      // The amount should be in either invoiced or processing balance
-      const processingAmount = Number(finance.processing_balance);
-      const invoicedAmount = Number(finance.invoiced_balance);
-
-      // Deduct from processing first, then invoiced
-      const deductFromProcessing = Math.min(amount, processingAmount);
-      const deductFromInvoiced = amount - deductFromProcessing;
-
-      finance.processing_balance = processingAmount - deductFromProcessing;
-      finance.invoiced_balance = invoicedAmount - deductFromInvoiced;
-
-      // Update lifetime stats
-      finance.total_withdrawn = Number(finance.total_withdrawn) + amount;
-      finance.total_earned = Number(finance.total_earned) + amount;
-      finance.last_withdrawal_at = new Date();
-      finance.last_transaction_at = new Date();
-
-      await queryRunner.manager.save(MerchantFinance, finance);
-
-      // Create transaction record for the withdrawal
-      const transaction = queryRunner.manager.create(
-        MerchantFinanceTransaction,
-        {
-          merchant_id: merchantId,
-          transaction_type: FinanceTransactionType.DEBIT,
-          amount: amount,
-          balance_before: processingAmount + invoicedAmount,
-          balance_after:
-            Number(finance.processing_balance) +
-            Number(finance.invoiced_balance),
-          reference_type: FinanceReferenceType.INVOICE_PAID,
-          reference_id: invoiceId,
-          reference_code: invoiceNo,
-          description: `Invoice payment: ${invoiceNo}`,
-          notes: paymentReference,
-          created_by: paidBy,
-          metadata: {
-            payment_reference: paymentReference,
-          },
-        },
-      );
-
-      await queryRunner.manager.save(MerchantFinanceTransaction, transaction);
-
-      await queryRunner.commitTransaction();
-
-      this.logger.log(
-        `Recorded invoice payment for merchant ${merchantId}: ${invoiceNo} = ${amount}`,
-      );
-
-      return transaction;
-    } catch (error) {
-      await queryRunner.rollbackTransaction();
-      this.logger.error(`Failed to record invoice payment: ${error.message}`);
-      throw error;
-    } finally {
-      await queryRunner.release();
-    }
+    return manager.save(MerchantFinanceTransaction, {
+      merchant_id: userId,
+      transaction_type: FinanceTransactionType.DEBIT,
+      amount,
+      balance_before: this.roundMoney(balanceAfter + amount),
+      balance_after: balanceAfter,
+      reference_type: FinanceReferenceType.INVOICE_PAID,
+      reference_id: invoice.id,
+      reference_code: invoice.invoice_no,
+      description: 'Invoice payment: ' + invoice.invoice_no,
+      notes: invoice.payment_reference,
+      created_by: adminUserId,
+      metadata: { payment_reference: invoice.payment_reference },
+    });
   }
 
   // ===== ADMIN ADJUSTMENTS =====

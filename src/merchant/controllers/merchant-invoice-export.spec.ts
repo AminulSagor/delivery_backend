@@ -5,7 +5,7 @@ import * as ExcelJS from 'exceljs';
 import { sign } from 'jsonwebtoken';
 import { FindManyOptions, FindOneOptions } from 'typeorm';
 import { UserRole } from '../../common/enums/user-role.enum';
-import { Parcel } from '../../parcels/entities/parcel.entity';
+import { Parcel, ParcelStatus } from '../../parcels/entities/parcel.entity';
 import { MerchantInvoice } from '../entities/merchant-invoice.entity';
 import { InvoiceCalculationService } from '../services/invoice-calculation.service';
 import { InvoicePdfService } from '../services/invoice-pdf.service';
@@ -23,6 +23,7 @@ describe('Invoice downloads', () => {
   const parcel = {
     invoice_id: invoiceId,
     tracking_number: 'TRACK-FIXTURE',
+    status: ParcelStatus.DELIVERED,
     customer_name: '=SUM(1,2)',
     customer_phone: '01700000001',
     customer_address: 'পরীক্ষার ঠিকানা, ঢাকা',
@@ -42,6 +43,7 @@ describe('Invoice downloads', () => {
       ...parcel,
       parcel_tx_id: null,
       tracking_number: 'TRACK-RETURN',
+      status: ParcelStatus.RETURNED,
       cod_collected_amount: 0,
       delivery_charge_applicable: false,
       return_charge_applicable: true,
@@ -153,6 +155,7 @@ describe('Invoice downloads', () => {
       'Discount',
       'Total Charge',
       'Payable Amount',
+      'Parcel Status',
     ]);
     expect((sheet.getRow(2).values as unknown[]).slice(1)).toEqual([
       'PARCEL-1',
@@ -168,10 +171,11 @@ describe('Invoice downloads', () => {
       7.5,
       80,
       920,
+      ParcelStatus.DELIVERED,
     ]);
     expect(sheet.getCell('A3').value).toBe('TRACK-RETURN');
     expect((sheet.getRow(3).values as unknown[]).slice(7)).toEqual([
-      0, 0, 0, 35, 0, 35, -35,
+      0, 0, 0, 35, 0, 35, -35, ParcelStatus.RETURNED,
     ]);
     expect(sheet.getCell('A14').value).toBe('PARCEL-13');
   });

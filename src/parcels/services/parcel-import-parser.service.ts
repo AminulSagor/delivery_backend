@@ -8,10 +8,67 @@ import {
 } from '../dto/bulk-import.dto';
 import { BulkOrderItemDto } from '../dto/bulk-suggest.dto';
 
+const GRID_HEADERS = [
+  'Store', 'Product Type', 'Merchant Order ID', 'Recipient Name', 'Recipient Phone',
+  'Recipient Address', 'Recipient City', 'Recipient Zone', 'Recipient Area',
+  'Amount To Collect', 'Weight', 'Quantity', 'Delivery Type', 'Product Description',
+];
+
 @Injectable()
 export class ParcelImportParserService {
   static readonly MAX_IMPORT_ROWS = 1000;
   static readonly SUPPORTED_EXTENSIONS = ['.csv', '.xlsx'];
+
+  async createBulkOrderTemplate(stores: { id: string; business_name: string }[]) {
+    const workbook = new ExcelJS.Workbook();
+    const grid = workbook.addWorksheet('Bulk Orders', { views: [{ state: 'frozen', ySplit: 1 }] });
+    grid.addRow(GRID_HEADERS).font = { bold: true };
+    grid.columns.forEach((column, index) => { column.width = index === 0 || index === 5 ? 45 : 23; });
+    grid.getColumn(3).numFmt = '@';
+    grid.getColumn(5).numFmt = '@';
+    if (stores.length) {
+      const choices = workbook.addWorksheet('Stores', { state: 'veryHidden' });
+      choices.addRow(['Approved stores']);
+      for (const store of stores) choices.addRow([`${store.business_name} [${store.id}]`]);
+      workbook.definedNames.add(`Stores!$A$2:$A$${stores.length + 1}`, 'ApprovedStores');
+      for (let index = 2; index <= ParcelImportParserService.MAX_IMPORT_ROWS + 1; index++) {
+        grid.getCell(index, 1).dataValidation = {
+          type: 'list',
+          allowBlank: true,
+          formulae: ['ApprovedStores'],
+          showErrorMessage: true,
+          errorTitle: 'Select an approved store',
+          error: 'Use a store from the list.',
+        };
+      }
+    }
+    return Buffer.from(await workbook.xlsx.writeBuffer());
+  }
+
+  async readBulkOrderGrid(file: Express.Multer.File): Promise<string[][]> {
+    if (!file?.buffer?.length || extname(file.originalname).toLowerCase() !== '.xlsx') {
+      throw new BadRequestException('A non-empty Excel template is required');
+    }
+    const sheet = await this.readWorksheet(file.buffer, '.xlsx');
+    const header = this.findHeaderRowNumber(sheet);
+    if (!header) throw new BadRequestException('The workbook is empty');
+    const firstRow = sheet.getRow(header);
+    const names = GRID_HEADERS.map((_, index) => firstRow.getCell(index + 1).text.trim());
+    if (!GRID_HEADERS.every((name, index) => name.toLowerCase() === names[index].toLowerCase())) {
+      throw new BadRequestException('Use the column order from the Bulk Order template');
+    }
+    const cells = [names];
+    sheet.eachRow({ includeEmpty: false }, (row, index) => {
+      if (index <= header) return;
+      const values = GRID_HEADERS.map((_, column) => row.getCell(column + 1).text.trim());
+      if (!values.some(Boolean)) return;
+      if (cells.length > ParcelImportParserService.MAX_IMPORT_ROWS) {
+        throw new BadRequestException('A maximum of 1000 parcel rows can be imported');
+      }
+      cells.push(values);
+    });
+    return cells;
+  }
 
   private readonly headerAliases: Partial<
     Record<keyof BulkOrderItemDto, string[]>

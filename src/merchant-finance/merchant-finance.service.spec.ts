@@ -1,4 +1,5 @@
 import { MerchantFinanceService } from './merchant-finance.service';
+import { MerchantFinance } from './entities/merchant-finance.entity';
 
 describe('MerchantFinanceService.getAvailableBalance', () => {
   const balanceFor = (
@@ -39,6 +40,48 @@ describe('MerchantFinanceService.getAvailableBalance', () => {
     await expect(
       balanceFor('50.00', { current_balance: '-100.00', hold_amount: '75.00' }),
     ).resolves.toBe(0);
+  });
+});
+
+describe('MerchantFinanceService.syncInvoiceBalances', () => {
+  it('rebuilds balance buckets from invoice and parcel records under the correct IDs', async () => {
+    const invoiceQuery = {
+      select: jest.fn().mockReturnThis(),
+      addSelect: jest.fn().mockReturnThis(),
+      where: jest.fn().mockReturnThis(),
+      setParameters: jest.fn().mockReturnThis(),
+      getRawOne: jest.fn().mockResolvedValue({ invoiced: '82.75', processing: '12.50' }),
+    };
+    const parcelQuery = {
+      where: jest.fn().mockReturnThis(),
+      andWhere: jest.fn().mockReturnThis(),
+      select: jest.fn().mockReturnThis(),
+      getRawOne: jest.fn().mockResolvedValue({ total: '21.40' }),
+    };
+    const insert = {
+      insert: jest.fn().mockReturnThis(),
+      into: jest.fn().mockReturnThis(),
+      values: jest.fn().mockReturnThis(),
+      orIgnore: jest.fn().mockReturnThis(),
+      execute: jest.fn(),
+    };
+    const manager = {
+      createQueryBuilder: jest.fn().mockReturnValueOnce(insert).mockReturnValueOnce(invoiceQuery),
+      getRepository: () => ({ createQueryBuilder: () => parcelQuery }),
+      findOneOrFail: jest.fn().mockResolvedValue({ pending_balance: '0.00', current_balance: '-50.00' }),
+      save: jest.fn(async (_entity, row) => row),
+    };
+    const service = Object.create(MerchantFinanceService.prototype) as MerchantFinanceService;
+
+    await expect(service.syncInvoiceBalances('merchant-profile', 'merchant-user', manager as never))
+      .resolves.toMatchObject({
+        pending_balance: 21.4, invoiced_balance: 82.75, processing_balance: 12.5, current_balance: '-50.00',
+      });
+    expect(manager.findOneOrFail).toHaveBeenCalledWith(MerchantFinance, {
+      where: { merchant_id: 'merchant-user' }, lock: { mode: 'pessimistic_write' },
+    });
+    expect(invoiceQuery.where).toHaveBeenCalledWith('invoice.merchant_id = :merchantId', { merchantId: 'merchant-profile' });
+    expect(parcelQuery.andWhere).toHaveBeenCalledWith('parcel.invoice_id IS NULL');
   });
 });
 

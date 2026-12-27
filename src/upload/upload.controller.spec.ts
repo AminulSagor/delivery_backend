@@ -7,6 +7,7 @@ describe('UploadController role boundaries', () => {
   const s3Service = {
     generateUploadUrl: jest.fn(),
     generateReadUrl: jest.fn(),
+    assertFileExists: jest.fn(),
   };
   const uploadAccessService = {
     canReadFile: jest.fn(),
@@ -92,6 +93,17 @@ describe('UploadController role boundaries', () => {
         user: { role: UserRole.MERCHANT, merchantId: 'merchant-a' },
       } as any),
     ).rejects.toThrow('File not found');
+    expect(s3Service.generateReadUrl).not.toHaveBeenCalled();
+  });
+
+  it('checks recorded NID files before signing a verification preview', async () => {
+    s3Service.assertFileExists.mockRejectedValueOnce(new Error('Object missing'));
+    await expect(controller.getReadUrl(
+      'merchants/nid/file.png',
+      { user: { role: UserRole.ADMIN } } as any,
+      'true',
+    )).rejects.toThrow('Object missing');
+    expect(s3Service.assertFileExists).toHaveBeenCalledWith('merchants/nid/file.png');
     expect(s3Service.generateReadUrl).not.toHaveBeenCalled();
   });
 });

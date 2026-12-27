@@ -518,7 +518,6 @@ export class MerchantController {
       user.merchantId,
       methodId,
       dto,
-      true,
     );
 
     return {

@@ -970,6 +970,7 @@ export class AdminService {
       hubManagerId,
       fromDate,
       toDate,
+      search,
       page = 1,
       limit = 10,
     } = query;
@@ -981,6 +982,15 @@ export class AdminService {
       .leftJoinAndSelect('transfer.hub', 'hub')
       .leftJoinAndSelect('transfer.reviewer', 'reviewer');
 
+    if (search?.trim()) {
+      queryBuilder.andWhere(
+        `(transfer.id::text ILIKE :term OR transfer.transaction_reference_id ILIKE :term
+          OR transfer.admin_account_name ILIKE :term OR transfer.admin_account_number ILIKE :term
+          OR hubManagerUser.full_name ILIKE :term OR hub.branch_name ILIKE :term
+          OR transfer.notes ILIKE :term)`,
+        { term: `%${search.trim()}%` },
+      );
+    }
     if (status) {
       queryBuilder.andWhere('transfer.status = :status', { status });
     }
@@ -1007,6 +1017,7 @@ export class AdminService {
 
     queryBuilder
       .orderBy('transfer.transfer_date', 'DESC')
+      .addOrderBy('transfer.id', 'DESC')
       .skip((page - 1) * limit)
       .take(limit);
 

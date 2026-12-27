@@ -78,4 +78,22 @@ describe('ParcelImportParserService', () => {
     expect(rows[0].item.product_price_raw).toBe('0');
     expect(rows[0].item.product_weight_raw).toBe('0');
   });
+
+  it('adds an approved-store dropdown and reads filled template rows without importing parcels', async () => {
+    const store = { id: '3f9a6865-18df-44bd-9088-7fc15d4df18c', business_name: 'Fixture Store' };
+    const template = await service.createBulkOrderTemplate([store]);
+    const workbook = new ExcelJS.Workbook();
+    await workbook.xlsx.load(Uint8Array.from(template).buffer);
+    const grid = workbook.getWorksheet('Bulk Orders')!;
+    const choice = `${store.business_name} [${store.id}]`;
+    expect(workbook.getWorksheet('Stores')!.getCell('A2').value).toBe(choice);
+    expect(grid.getCell('A2').dataValidation).toMatchObject({ type: 'list', formulae: ['ApprovedStores'] });
+    grid.getCell('A2').value = choice;
+    grid.getCell('D2').value = 'Customer';
+    grid.getCell('E2').value = '01712345678';
+    const populated = await workbook.xlsx.writeBuffer();
+    const rows = await service.readBulkOrderGrid(createFile('bulk-template.xlsx', Buffer.from(populated)));
+    expect(rows).toHaveLength(2);
+    expect(rows[1].slice(0, 5)).toEqual([choice, '', '', 'Customer', '01712345678']);
+  });
 });

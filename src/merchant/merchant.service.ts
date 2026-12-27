@@ -8,6 +8,7 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, In, Repository } from 'typeorm';
+import { validateSync } from 'class-validator';
 import { Merchant } from './entities/merchant.entity';
 import { User } from '../users/entities/user.entity';
 import { MerchantSignupDto } from './dto/create-merchant.dto';
@@ -42,6 +43,14 @@ import {
 import { UpdateMerchantPasswordDto } from './dto/update-merchant-password.dto';
 import { MerchantDashboardQueryDto } from './dto/merchant-dashboard-query.dto';
 import { MerchantDeliveryPerformanceQueryDto } from './dto/merchant-delivery-performance-query.dto';
+import { S3Service } from '../upload/s3-upload.service';
+
+const payoutFields: Record<PayoutMethodType, ReadonlyArray<keyof Omit<AddPayoutMethodDto, 'method_type'>>> = {
+  [PayoutMethodType.BANK_ACCOUNT]: ['bank_name', 'district', 'branch_name', 'account_holder_name', 'account_number', 'routing_number'],
+  [PayoutMethodType.BKASH]: ['bkash_number', 'bkash_account_holder_name', 'bkash_account_type'],
+  [PayoutMethodType.NAGAD]: ['nagad_number', 'nagad_account_holder_name', 'nagad_account_type'],
+  [PayoutMethodType.CASH]: [],
+};
 
 export interface DeliveryPerformanceTrendPoint {
   day: string;
@@ -82,6 +91,7 @@ export class MerchantService {
     private usersService: UsersService,
     private emailService: EmailService,
     private smsService: SmsService,
+    private readonly uploadService: S3Service,
   ) {}
 
   async signup(dto: MerchantSignupDto): Promise<Merchant> {
@@ -1841,7 +1851,12 @@ export class MerchantService {
   async getAvailablePayoutMethods(
     merchantId: string,
   ): Promise<PayoutMethodType[]> {
-    return Object.values(PayoutMethodType);
+    const methods = await this.payoutMethodRepository.find({
+      where: { merchant_id: merchantId },
+      select: { method_type: true },
+    });
+    const addedTypes = new Set(methods.map((method) => method.method_type));
+    return Object.values(PayoutMethodType).filter((type) => !addedTypes.has(type));
   }
 
   /**
@@ -1907,89 +1922,35 @@ export class MerchantService {
     merchantId: string,
     dto: AddPayoutMethodDto,
   ): Promise<MerchantPayoutMethod> {
-    // Prevent exact duplicates
-    if (dto.method_type === PayoutMethodType.BANK_ACCOUNT) {
-      const existing = await this.payoutMethodRepository.findOne({
-        where: {
-          merchant_id: merchantId,
-          method_type: PayoutMethodType.BANK_ACCOUNT,
-          account_number: dto.account_number,
-          routing_number: dto.routing_number,
-        },
+    return this.withLockedMerchantPayouts(merchantId, async (payouts) => {
+      const existing = await payouts.findOneBy({
+        merchant_id: merchantId,
+        method_type: dto.method_type,
       });
-      if (existing)
-        throw new ConflictException('This bank account is already added');
-    } else if (dto.method_type === PayoutMethodType.BKASH) {
-      const existing = await this.payoutMethodRepository.findOne({
-        where: {
-          merchant_id: merchantId,
-          method_type: PayoutMethodType.BKASH,
-          bkash_number: dto.bkash_number,
-        },
-      });
-      if (existing)
-        throw new ConflictException('This bKash number is already added');
-    } else if (dto.method_type === PayoutMethodType.NAGAD) {
-      const existing = await this.payoutMethodRepository.findOne({
-        where: {
-          merchant_id: merchantId,
-          method_type: PayoutMethodType.NAGAD,
-          nagad_number: dto.nagad_number,
-        },
-      });
-      if (existing)
-        throw new ConflictException('This Nagad number is already added');
-    } else if (dto.method_type === PayoutMethodType.CASH) {
-      const existing = await this.payoutMethodRepository.findOne({
-        where: {
-          merchant_id: merchantId,
-          method_type: PayoutMethodType.CASH,
-        },
-      });
-      if (existing)
-        throw new ConflictException('Cash payout method already exists');
-    }
-
-    // Create payout method
-    const payoutMethod = this.payoutMethodRepository.create({
-      merchant_id: merchantId,
-      method_type: dto.method_type,
-      status:
-        dto.method_type === PayoutMethodType.CASH
-          ? PayoutMethodStatus.VERIFIED // Auto-verify cash
-          : PayoutMethodStatus.PENDING,
-      verified_at:
-        dto.method_type === PayoutMethodType.CASH ? new Date() : null,
-      // Bank account fields
-      bank_name: dto.bank_name || null,
-      district: dto.district || null,
-      branch_name: dto.branch_name || null,
-      account_holder_name: dto.account_holder_name || null,
-      account_number: dto.account_number || null,
-      routing_number: dto.routing_number || null,
-      // bKash fields
-      bkash_number: dto.bkash_number || null,
-      bkash_account_holder_name: dto.bkash_account_holder_name || null,
-      bkash_account_type: dto.bkash_account_type || null,
-      // Nagad fields
-      nagad_number: dto.nagad_number || null,
-      nagad_account_holder_name: dto.nagad_account_holder_name || null,
-      nagad_account_type: dto.nagad_account_type || null,
+      if (existing) {
+        throw new ConflictException('A payout method of this type already exists. Edit the existing method.');
+      }
+      return payouts.save(payouts.create({
+        ...dto,
+        merchant_id: merchantId,
+        status: PayoutMethodStatus.PENDING,
+        is_default: false,
+      }));
     });
+  }
 
-    const saved = await this.payoutMethodRepository.save(payoutMethod);
-
-    // If no default exists and this is verified, set as default
-    const hasDefault = await this.payoutMethodRepository.findOne({
-      where: { merchant_id: merchantId, is_default: true },
+  private async withLockedMerchantPayouts<T>(
+    merchantId: string,
+    work: (payouts: Repository<MerchantPayoutMethod>) => Promise<T>,
+  ): Promise<T> {
+    return this.payoutMethodRepository.manager.transaction(async (manager) => {
+      const merchant = await manager.getRepository(Merchant).findOne({
+        where: { id: merchantId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!merchant) throw new NotFoundException('Merchant not found');
+      return work(manager.getRepository(MerchantPayoutMethod));
     });
-
-    if (!hasDefault && saved.status === PayoutMethodStatus.VERIFIED) {
-      saved.is_default = true;
-      await this.payoutMethodRepository.save(saved);
-    }
-
-    return saved;
   }
 
   /**
@@ -1999,45 +1960,36 @@ export class MerchantService {
     merchantId: string,
     methodId: string,
     dto: UpdatePayoutMethodDto,
-    pendingOnly = false,
   ): Promise<MerchantPayoutMethod> {
-    const method = await this.payoutMethodRepository.findOne({
-      where: { id: methodId, merchant_id: merchantId },
-    });
-
-    if (!method) {
-      throw new NotFoundException('Payout method not found');
-    }
-
-    if (pendingOnly) {
-      const filters = {
-        id: methodId,
-        merchant_id: merchantId,
+    return this.withLockedMerchantPayouts(merchantId, async (payouts) => {
+      const method = await payouts.findOneBy({ id: methodId, merchant_id: merchantId });
+      if (!method) throw new NotFoundException('Payout method not found');
+      const { method_type, ...details } = dto;
+      if (method_type && method_type !== method.method_type) {
+        throw new BadRequestException('The payout method type cannot be changed');
+      }
+      if (!Object.entries(details).some(([key, value]) => method[key] !== value)) {
+        return method;
+      }
+      const fields = payoutFields[method.method_type];
+      if (Object.keys(details).some((key) => !fields.some((field) => field === key))) {
+        throw new BadRequestException('One or more fields do not belong to this payout method type');
+      }
+      const updated = Object.assign(new AddPayoutMethodDto(),
+        { method_type: method.method_type },
+        Object.fromEntries(fields.map((key) => [key, key in details ? details[key] : method[key]])),
+      );
+      const errors = validateSync(updated).flatMap(({ constraints }) => Object.values(constraints ?? {}));
+      if (errors.length) throw new BadRequestException(errors);
+      Object.assign(method, details, {
         status: PayoutMethodStatus.PENDING,
-      };
-      if (method.status !== PayoutMethodStatus.PENDING) {
-        throw new ConflictException(
-          'Verified payout details cannot be edited. Add a replacement method.',
-        );
-      }
-      if (Object.keys(dto).length > 0) {
-        const result = await this.payoutMethodRepository.update(filters, dto);
-        if (!result.affected) {
-          throw new ConflictException(
-            'The payout method is no longer pending. Reload payout settings.',
-          );
-        }
-      }
-      return this.payoutMethodRepository.findOneByOrFail({
-        id: methodId,
-        merchant_id: merchantId,
+        verified_at: null,
+        verified_by: null,
+        is_default: false,
+        updated_at: new Date(Math.max(Date.now(), method.updated_at.getTime() + 1)),
       });
-    }
-
-    // Update fields based on method type
-    Object.assign(method, dto);
-
-    return await this.payoutMethodRepository.save(method);
+      return payouts.save(method);
+    });
   }
 
   /**
@@ -2072,42 +2024,19 @@ export class MerchantService {
     adminId: string,
     expectedUpdatedAt?: string,
   ): Promise<MerchantPayoutMethod> {
-    if (expectedUpdatedAt !== undefined) {
-      return this.payoutMethodRepository.manager.transaction(async (manager) => {
-        const payouts = manager.getRepository(MerchantPayoutMethod);
-        const candidate = await payouts.findOneBy({ id: methodId });
-        if (!candidate) throw new NotFoundException('Payout method not found');
-
-        // Serialize reviews for a merchant before choosing a default method.
-        await manager.getRepository(Merchant).findOne({
-          where: { id: candidate.merchant_id },
-          lock: { mode: 'pessimistic_write' },
-        });
-        const method = await payouts.findOne({
-          where: { id: methodId },
-          lock: { mode: 'pessimistic_write' },
-        });
-        if (
-          !method ||
-          method.status !== PayoutMethodStatus.PENDING ||
-          method.updated_at.getTime() !== Date.parse(expectedUpdatedAt)
-        ) {
-          throw new ConflictException('The payout method changed. Review the current details before verifying.');
-        }
-
-        return this.saveVerifiedPayoutMethod(payouts, method, adminId);
-      });
-    }
-
-    const method = await this.payoutMethodRepository.findOne({
-      where: { id: methodId },
+    const candidate = await this.payoutMethodRepository.findOneBy({ id: methodId });
+    if (!candidate) throw new NotFoundException('Payout method not found');
+    return this.withLockedMerchantPayouts(candidate.merchant_id, async (payouts) => {
+      const method = await payouts.findOneBy({ id: methodId });
+      if (!method) throw new NotFoundException('Payout method not found');
+      if (expectedUpdatedAt !== undefined && (
+        method.status !== PayoutMethodStatus.PENDING ||
+        method.updated_at.getTime() !== Date.parse(expectedUpdatedAt)
+      )) {
+        throw new ConflictException('The payout method changed. Review the current details before verifying.');
+      }
+      return this.saveVerifiedPayoutMethod(payouts, method, adminId);
     });
-
-    if (!method) {
-      throw new NotFoundException('Payout method not found');
-    }
-
-    return this.saveVerifiedPayoutMethod(this.payoutMethodRepository, method, adminId);
   }
 
   private async saveVerifiedPayoutMethod(
@@ -2141,29 +2070,21 @@ export class MerchantService {
     merchantId: string,
     methodId: string,
   ): Promise<MerchantPayoutMethod> {
-    const method = await this.payoutMethodRepository.findOne({
-      where: { id: methodId, merchant_id: merchantId },
-    });
-
-    if (!method) {
-      throw new NotFoundException('Payout method not found');
-    }
-
-    if (method.status !== PayoutMethodStatus.VERIFIED) {
-      throw new BadRequestException(
-        'Only verified methods can be set as default',
+    return this.withLockedMerchantPayouts(merchantId, async (payouts) => {
+      const method = await payouts.findOneBy({ id: methodId, merchant_id: merchantId });
+      if (!method) throw new NotFoundException('Payout method not found');
+      if (method.status !== PayoutMethodStatus.VERIFIED) {
+        throw new BadRequestException('Only verified methods can be set as default');
+      }
+      await payouts.update(
+        { merchant_id: merchantId, is_default: true },
+        { is_default: false },
       );
-    }
-
-    // Unset current default
-    await this.payoutMethodRepository.update(
-      { merchant_id: merchantId, is_default: true },
-      { is_default: false },
-    );
-
-    // Set new default
-    method.is_default = true;
-    return await this.payoutMethodRepository.save(method);
+      // The loaded row may have been the previous default.
+      await payouts.update(method.id, { is_default: true });
+      method.is_default = true;
+      return method;
+    });
   }
 
   /**
@@ -2462,6 +2383,11 @@ export class MerchantService {
   // --- API 3: Update NID ---
   async updateNid(merchantId: string, dto: UpdateNidDto) {
     const profile = await this.getOrCreateProfile(merchantId);
+    if (profile.nid_number !== dto.nid_number ||
+      profile.nid_front_url !== dto.nid_front_url ||
+      profile.nid_back_url !== dto.nid_back_url) {
+      profile.nid_verified = false;
+    }
     profile.nid_number = dto.nid_number;
     profile.nid_front_url = dto.nid_front_url;
     profile.nid_back_url = dto.nid_back_url;
@@ -2629,8 +2555,26 @@ export class MerchantService {
       );
     }
 
-    profile[verifiedField] = true;
-    await this.profileRepo.save(profile);
+    if (documentType === 'nid') {
+      if (!profile.nid_front_url || !profile.nid_back_url) {
+        throw new BadRequestException('The NID front and back files are required for approval');
+      }
+      await Promise.all([
+        this.uploadService.assertFileExists(profile.nid_front_url),
+        this.uploadService.assertFileExists(profile.nid_back_url),
+      ]);
+      const result = await this.profileRepo.update({
+        id: profile.id,
+        nid_number: profile.nid_number,
+        nid_front_url: profile.nid_front_url,
+        nid_back_url: profile.nid_back_url,
+        nid_verified: false,
+      }, { nid_verified: true });
+      if (!result.affected) throw new ConflictException('The NID submission changed. Reload and review the current files.');
+    } else {
+      profile[verifiedField] = true;
+      await this.profileRepo.save(profile);
+    }
 
     return {
       merchant_id: merchantId,

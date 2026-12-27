@@ -18,7 +18,7 @@ import { Response } from 'express';
 import { MerchantInvoiceService } from '../services/merchant-invoice.service';
 import { InvoiceCalculationService } from '../services/invoice-calculation.service';
 import { GenerateInvoiceDto } from '../dto/generate-invoice.dto';
-import { PayInvoiceDto } from '../dto/pay-invoice.dto';
+import { BulkPayInvoicesDto, ExportEblInvoicesDto, PayInvoiceDto } from '../dto/pay-invoice.dto';
 import { InvoiceQueryDto } from '../dto/invoice-query.dto';
 import { UnpaidByStoreQueryDto } from '../dto/unpaid-by-store-query.dto';
 import { UpdateInvoiceStatusDto } from '../dto/update-invoice-status.dto';
@@ -953,9 +953,36 @@ export class MerchantInvoiceController {
   }
 
   /**
-   * Mark invoice as paid (Admin only)
-   * POST /merchant-invoices/:id/pay
+   * Download a worksheet for preparing an EBL Connect batch.
    */
+  @Post('export/ebl')
+  @Roles(UserRole.ADMIN)
+  @HttpCode(HttpStatus.OK)
+  async exportEblInvoiceWorksheet(@Body() dto: ExportEblInvoicesDto, @Res() response: Response) {
+    const file = await this.merchantInvoiceService.exportEblInvoiceWorksheet(dto);
+    response.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    response.setHeader('Content-Disposition', 'attachment; filename="ebl-payment-worksheet.xlsx"');
+    response.setHeader('Cache-Control', 'private, no-store');
+    response.send(file);
+  }
+
+  @Post('bulk-pay')
+  @Roles(UserRole.ADMIN)
+  @HttpCode(HttpStatus.OK)
+  async bulkPayInvoices(@Body() dto: BulkPayInvoicesDto, @Req() req: any) {
+    const invoices = await this.merchantInvoiceService.markInvoicesAsPaid(
+      dto.invoice_ids,
+      req.user.userId,
+      dto,
+    );
+
+    return {
+      success: true,
+      data: { invoices },
+      message: 'Invoice payments recorded successfully',
+    };
+  }
+
   @Post(':id/pay')
   @Roles(UserRole.ADMIN)
   @HttpCode(HttpStatus.OK)

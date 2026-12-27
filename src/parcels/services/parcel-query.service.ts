@@ -7,19 +7,11 @@ import {
   ParcelQueryDto,
 } from '../dto/parcel-query.dto';
 import { Parcel, ParcelStatus } from '../entities/parcel.entity';
+import { COMPLETED_PARCEL_STATUSES } from '../parcel-return-statuses';
 import {
   RiderParcelSummaryQueryDto,
   RiderParcelSummaryType,
 } from '../../riders/dto/rider-parcel-summary-query.dto';
-
-export const COMPLETED_PARCEL_STATUSES: ParcelStatus[] = [
-  ParcelStatus.DELIVERED,
-  ParcelStatus.PARTIAL_DELIVERY,
-  ParcelStatus.EXCHANGE,
-  ParcelStatus.PAID_RETURN,
-  ParcelStatus.RETURNED,
-  ParcelStatus.RETURN_TO_MERCHANT,
-];
 
 const ACTIVE_PARCEL_STATUSES: ParcelStatus[] = [
   ParcelStatus.PENDING,
@@ -37,6 +29,7 @@ const ACTIVE_PARCEL_STATUSES: ParcelStatus[] = [
 export interface ParcelQueryResult {
   items: Parcel[];
   pagination: PaginationMeta;
+  available_statuses?: ParcelStatus[];
   summary: {
     total: number;
     by_status: Record<string, number>;
@@ -74,10 +67,20 @@ export class ParcelQueryService {
       { hubId },
     );
 
-    this.applyStatusAndAssignmentFilters(query, options);
     this.applyCommonFilters(query, options);
     this.applyDateFilter(query, options);
 
+    let availableStatuses: ParcelStatus[] | undefined;
+    if (options.includeStatusOptions === 'true') {
+      const scoped = query.clone();
+      const scope = { ...options, status: options.status === 'ACTIVE' ? options.status : undefined };
+      this.applyStatusAndAssignmentFilters(scoped, scope);
+      const rows = await scoped.select('parcel.status', 'status').distinct(true).orderBy('status', 'ASC')
+        .getRawMany<{ status: ParcelStatus }>();
+      availableStatuses = rows.map(({ status }) => status);
+    }
+
+    this.applyStatusAndAssignmentFilters(query, options);
     const summaryQuery = query.clone();
     const total = await query.getCount();
     const summaryRows: Array<{
@@ -99,6 +102,7 @@ export class ParcelQueryService {
 
     return {
       items,
+      ...(availableStatuses && { available_statuses: availableStatuses }),
       pagination: {
         total,
         page,

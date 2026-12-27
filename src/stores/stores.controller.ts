@@ -10,6 +10,8 @@ import {
   UseGuards,
   HttpCode,
   HttpStatus,
+  DefaultValuePipe,
+  ParseBoolPipe,
 } from '@nestjs/common';
 import { StoresService } from './stores.service';
 import { CreateStoreDto } from './dto/create-store.dto';
@@ -66,6 +68,8 @@ export class StoresController {
     @Query('page') page?: string,
     @Query('limit') limit?: string,
     @Query('search') search?: string,
+    @Query('advance_payment_enabled', new DefaultValuePipe(false), ParseBoolPipe)
+    advancePaymentEnabled = false,
   ) {
     const pageNum = page ? parseInt(page, 10) : 1;
     const limitNum = limit ? parseInt(limit, 10) : 10;
@@ -76,6 +80,7 @@ export class StoresController {
       limitNum,
       search,
       status,
+      advancePaymentEnabled,
     );
     return {
       stores: stores.map(toStoreDetail),

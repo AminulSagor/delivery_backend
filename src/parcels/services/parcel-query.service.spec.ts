@@ -16,6 +16,7 @@ function queryBuilder(rawRows: any[] = []) {
     where: jest.fn(),
     andWhere: jest.fn(),
     select: jest.fn(),
+    distinct: jest.fn(),
     addSelect: jest.fn(),
     groupBy: jest.fn(),
     orderBy: jest.fn(),
@@ -31,6 +32,7 @@ function queryBuilder(rawRows: any[] = []) {
     'where',
     'andWhere',
     'select',
+    'distinct',
     'addSelect',
     'groupBy',
     'orderBy',
@@ -43,6 +45,22 @@ function queryBuilder(rawRows: any[] = []) {
 }
 
 describe('ParcelQueryService', () => {
+  it('returns available statuses across pages within the selected hub and rider scope', async () => {
+    const query = queryBuilder();
+    const options = queryBuilder([{ status: ParcelStatus.IN_HUB }, { status: ParcelStatus.DELIVERED }]);
+    query.clone = jest.fn().mockReturnValueOnce(options).mockReturnValueOnce(queryBuilder());
+    const service = new ParcelQueryService({ createQueryBuilder: () => query } as never);
+    const result = await service.queryHubParcels('hub-1', {
+      status: ParcelStatus.DELIVERED, riderId: 'rider-1', includeStatusOptions: 'true', page: 2, limit: 1,
+    });
+    expect(query.where).toHaveBeenCalledWith(expect.stringContaining('current_hub_id'), { hubId: 'hub-1' });
+    expect(query.andWhere).toHaveBeenCalledWith('parcel.assigned_rider_id = :riderId', { riderId: 'rider-1' });
+    expect(query.andWhere).toHaveBeenCalledWith('parcel.status = :status', { status: ParcelStatus.DELIVERED });
+    expect(options.distinct).toHaveBeenCalledWith(true);
+    expect(options.skip).not.toHaveBeenCalled();
+    expect(options.andWhere).not.toHaveBeenCalledWith('parcel.status = :status', expect.anything());
+    expect(result.available_statuses).toEqual([ParcelStatus.IN_HUB, ParcelStatus.DELIVERED]);
+  });
   it('applies completed history and third-party provider filters together', async () => {
     const main = queryBuilder();
     const summary = queryBuilder([
@@ -86,6 +104,36 @@ describe('ParcelQueryService', () => {
       cod_amount: 1000,
       total_charge: 120,
     });
+  });
+
+  it('keeps Hub History status choices in the searched and dated scope on later pages', async () => {
+    const query = queryBuilder();
+    const options = queryBuilder([{ status: ParcelStatus.DELIVERED }, { status: ParcelStatus.PAID_RETURN }]);
+    query.clone = jest.fn().mockReturnValueOnce(options).mockReturnValueOnce(queryBuilder());
+    const service = new ParcelQueryService({ createQueryBuilder: () => query } as never);
+
+    const result = await service.queryHubParcels('hub-1', {
+      history: true,
+      status: ParcelStatus.PAID_RETURN,
+      search: 'order-123',
+      startDate: '2026-12-01',
+      endDate: '2026-12-14',
+      includeStatusOptions: 'true',
+      page: 2,
+      limit: 1,
+    });
+
+    expect(query.andWhere).toHaveBeenCalledWith(expect.stringContaining('parcel.merchant_order_id'), { search: '%order-123%' });
+    expect(query.andWhere).toHaveBeenCalledWith(expect.stringContaining('BETWEEN'), expect.anything());
+    expect(options.andWhere).toHaveBeenCalledWith('parcel.status IN (:...completedStatuses)', {
+      completedStatuses: expect.arrayContaining([ParcelStatus.PAID_RETURN, ParcelStatus.DELIVERED]),
+    });
+    expect(query.andWhere).toHaveBeenCalledWith('parcel.status IN (:...completedStatuses)', {
+      completedStatuses: [ParcelStatus.PAID_RETURN],
+    });
+    expect(query.skip).toHaveBeenCalledWith(1);
+    expect(result.available_statuses).toEqual([ParcelStatus.DELIVERED, ParcelStatus.PAID_RETURN]);
+    expect(result.pagination).toMatchObject({ page: 2, limit: 1, total: 2, totalPages: 2 });
   });
 
   it('rejects a non-completed status in history mode', async () => {

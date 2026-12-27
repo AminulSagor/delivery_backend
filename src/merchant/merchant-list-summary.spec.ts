@@ -95,6 +95,7 @@ describe('MerchantService merchant-list summary', () => {
       {} as any,
       {} as any,
       {} as any,
+      {} as any,
     );
 
     const result = await service.findAll({ page: 1, limit: 1 });

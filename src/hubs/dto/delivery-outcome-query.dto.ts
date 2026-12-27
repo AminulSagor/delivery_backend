@@ -13,7 +13,10 @@ import { Type } from 'class-transformer';
 import { ParcelStatus } from '../../parcels/entities/parcel.entity';
 import { PaginationDto } from '../../common/dto/pagination.dto';
 import { DeliveryType } from '../../common/enums/delivery-type.enum';
-import { UNPROCESSED_DELIVERY_OUTCOMES } from '../../parcels/parcel-return-statuses';
+import {
+  COMPLETED_PARCEL_STATUSES,
+  UNPROCESSED_DELIVERY_OUTCOMES,
+} from '../../parcels/parcel-return-statuses';
 
 /**
  * Delivery outcome statuses for returns/exchanges
@@ -23,7 +26,7 @@ import { UNPROCESSED_DELIVERY_OUTCOMES } from '../../parcels/parcel-return-statu
  */
 export const DELIVERY_OUTCOME_STATUSES = UNPROCESSED_DELIVERY_OUTCOMES;
 
-export class DeliveryOutcomeQueryDto extends PaginationDto {
+class DeliveryOutcomeListQueryDto extends PaginationDto {
   @IsOptional()
   @Type(() => Number)
   @IsInt()
@@ -42,11 +45,8 @@ export class DeliveryOutcomeQueryDto extends PaginationDto {
   sortBy?: string = 'updated_at';
 
   @IsOptional()
-  @IsIn(DELIVERY_OUTCOME_STATUSES, {
-    message:
-      `Invalid status. Must be one of: ${DELIVERY_OUTCOME_STATUSES.join(', ')}`,
-  })
-  status?: ParcelStatus;
+  @IsIn(['true', 'false'])
+  includeStatusOptions?: string;
 
   @IsOptional()
   zone?: string;
@@ -82,4 +82,18 @@ export class DeliveryOutcomeQueryDto extends PaginationDto {
   @IsOptional()
   @IsEnum(DeliveryType, { message: 'Invalid delivery type' })
   deliveryType?: DeliveryType;
+}
+
+export class DeliveryOutcomeQueryDto extends DeliveryOutcomeListQueryDto {
+  @IsOptional()
+  @IsIn(DELIVERY_OUTCOME_STATUSES, {
+    message: `Invalid status. Must be one of: ${DELIVERY_OUTCOME_STATUSES.join(', ')}`,
+  })
+  status?: ParcelStatus;
+}
+
+export class ParcelHistoryQueryDto extends DeliveryOutcomeListQueryDto {
+  @IsOptional()
+  @IsIn(COMPLETED_PARCEL_STATUSES)
+  status?: ParcelStatus;
 }

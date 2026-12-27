@@ -2,6 +2,7 @@ import { ConflictException } from '@nestjs/common';
 import { PayoutMethodStatus } from '../common/enums/payout-method-status.enum';
 import { PayoutMethodType } from '../common/enums/payout-method-type.enum';
 import { UserRole } from '../common/enums/user-role.enum';
+import { BkashAccountType } from '../common/enums/account-type.enum';
 import { Merchant } from './entities/merchant.entity';
 import { MerchantController } from './merchant.controller';
 import { MerchantService } from './merchant.service';
@@ -22,6 +23,7 @@ function setup() {
     method_type: PayoutMethodType.BKASH,
     bkash_number: '01700000001',
     bkash_account_holder_name: 'Fixture account holder',
+    bkash_account_type: BkashAccountType.PERSONAL,
     account_number: 'wrong-method-type',
     updated_at: date,
     created_at: date,
@@ -35,6 +37,7 @@ function setup() {
   };
   const merchants = { findOne: jest.fn(async () => ({ id: 'merchant-1' })) };
   const repository = {
+    create: jest.fn((row) => row),
     findAndCount: jest.fn(async ({ where, skip, take }) => {
       const rows = [method, otherMethod].filter(
         (row) => row.status === where.status,
@@ -46,7 +49,11 @@ function setup() {
         (row) => row.merchant_id === where.merchant_id,
       ),
     ),
-    findOneBy: jest.fn(async () => method),
+    findOneBy: jest.fn(async (where) =>
+      [method, otherMethod].find((row) =>
+        Object.entries(where).every(([key, value]) => row[key] === value),
+      ) ?? null,
+    ),
     findOne: jest.fn(async ({ where }) =>
       'is_default' in where ? null : method,
     ),
@@ -128,7 +135,7 @@ describe('Merchant payout approval', () => {
     );
   });
 
-  it('rejects a stale review and prevents a merchant edit after approval', async () => {
+  it('resubmits edited details and rejects a stale approval', async () => {
     const { controller, method, repository, date } = setup();
     const admin = { userId: 'admin-1' };
     const merchant = { merchantId: method.merchant_id };
@@ -146,7 +153,31 @@ describe('Merchant payout approval', () => {
       controller.updatePayoutMethod(merchant, method.id, {
         bkash_number: '01700000002',
       }),
-    ).rejects.toBeInstanceOf(ConflictException);
-    expect(repository.update).not.toHaveBeenCalled();
+    ).resolves.toMatchObject({ data: { method: {
+      bkash_number: '01700000002',
+      status: PayoutMethodStatus.PENDING,
+      is_default: false,
+      verified_by: null,
+    } } });
+    await expect(controller.verifyPayoutMethod(method.id, admin, {
+      expected_updated_at: date.toISOString(),
+    })).rejects.toBeInstanceOf(ConflictException);
+  });
+
+  it('allows only one method per type and puts new cash methods in the Admin queue', async () => {
+    const { controller, method } = setup();
+    const merchant = { merchantId: method.merchant_id };
+    expect((await controller.getAvailablePayoutMethods(merchant)).data.available_methods)
+      .not.toContain(PayoutMethodType.BKASH);
+    await expect(controller.addPayoutMethod(merchant, {
+      method_type: PayoutMethodType.BKASH,
+      bkash_number: '01700000002',
+    })).rejects.toBeInstanceOf(ConflictException);
+    await expect(controller.addPayoutMethod(merchant, {
+      method_type: PayoutMethodType.CASH,
+    })).resolves.toMatchObject({ data: { method: {
+      method_type: PayoutMethodType.CASH,
+      status: PayoutMethodStatus.PENDING,
+    } } });
   });
 });

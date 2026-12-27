@@ -1,6 +1,6 @@
 import type { ParcelTrackingEvent } from './entities/parcel-tracking-event.entity';
 import { Parcel, ParcelStatus } from './entities/parcel.entity';
-import { ParcelTrackingEventType as Event } from './parcel-tracking.types';
+import { ParcelTrackingActorType as Actor, ParcelTrackingEventType as Event } from './parcel-tracking.types';
 
 export type TimelineAudience =
   | { role: 'ADMIN' | 'MERCHANT' | 'CUSTOMER' }
@@ -171,7 +171,17 @@ function getEventDisplay(
   return events[event.event_type] ?? { title: 'Parcel updated' };
 }
 
-function getEventDetails(event: ParcelTrackingEvent, staff: boolean) {
+const actorPanels: Record<Actor, string> = {
+  [Actor.ADMIN]: 'Admin',
+  [Actor.HUB]: 'Hub',
+  [Actor.MERCHANT]: 'Merchant',
+  [Actor.RIDER]: 'Rider',
+  [Actor.SYSTEM]: 'System',
+  [Actor.CARRYBEE]: 'Carrybee',
+  [Actor.THIRD_PARTY]: 'Delivery partner',
+};
+
+function getEventDetails(event: ParcelTrackingEvent, staff: boolean, riderPhones: ReadonlyMap<string, string>) {
   const details: string[] = [];
   if (event.from_hub_name && event.to_hub_name) {
     details.push(`${event.from_hub_name} → ${event.to_hub_name}`);
@@ -179,9 +189,13 @@ function getEventDetails(event: ParcelTrackingEvent, staff: boolean) {
     const hub = event.to_hub_name || event.hub_name || event.from_hub_name;
     if (hub) details.push(hub);
   }
-  if (staff && event.rider_name) details.push(`Rider: ${event.rider_name}`);
-  if (staff && event.actor_name && event.actor_name !== event.rider_name) {
-    details.push(`Updated by ${event.actor_name}`);
+  if (staff && event.rider_name) {
+    const phone = event.rider_id ? riderPhones.get(event.rider_id) : undefined;
+    details.push(`Rider: ${event.rider_name}${phone ? ` · ${phone}` : ''}`);
+  }
+  if (staff && event.actor_name) {
+    const panel = actorPanels[event.actor_type];
+    details.push(`Updated by ${event.actor_name}${panel ? ` (${panel})` : ''}`);
   }
   const reason = event.metadata?.reason;
   if (
@@ -207,6 +221,7 @@ export function buildParcelTimeline(
   linkedReturns: Parcel[],
   entries: TimelineEntry[],
   audience: TimelineAudience,
+  riderPhones: ReadonlyMap<string, string> = new Map(),
 ) {
   const isCustomer = audience.role === 'CUSTOMER';
   const staff = audience.role === 'ADMIN' || audience.role === 'HUB';
@@ -282,7 +297,7 @@ export function buildParcelTimeline(
           : display.title,
       stage: display.stage,
       badge: display.badge,
-      details: isCustomer ? [] : getEventDetails(event, staff),
+      details: isCustomer ? [] : getEventDetails(event, staff, riderPhones),
       is_return: !!owner.is_return_parcel,
       is_legacy_backfill: event.source === 'LEGACY_BACKFILL',
     })),

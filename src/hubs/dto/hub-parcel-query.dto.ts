@@ -1,4 +1,4 @@
-import { IsOptional, IsEnum, IsIn, IsUUID } from 'class-validator';
+import { IsOptional, IsEnum, IsIn, IsUUID, IsString, MaxLength } from 'class-validator';
 import { ParcelQueryDto } from '../../parcels/dto/parcel-query.dto';
 import { CodStatus } from '../../parcels/entities/parcel.entity';
 
@@ -24,4 +24,11 @@ export class HubTransferParcelQueryDto extends HubParcelQueryDto {
   @IsOptional()
   @IsIn(['true', 'false'])
   returnOnly?: string;
+}
+
+export class HubParcelAssignmentQueryDto extends HubParcelQueryDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  scan?: string;
 }

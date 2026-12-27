@@ -6,11 +6,18 @@ import {
   Min,
   Max,
   IsDateString,
+  IsString,
+  MaxLength,
 } from 'class-validator';
 import { Type } from 'class-transformer';
 import { InvoiceStatus } from '../entities/merchant-invoice.entity';
 
 export class InvoiceQueryDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  search?: string;
+
   @IsOptional()
   @IsUUID()
   merchant_id?: string;

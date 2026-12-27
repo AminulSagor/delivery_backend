@@ -113,6 +113,7 @@ export class UploadController {
   async getReadUrl(
     @Query('fileKey') fileKey: string,
     @Request() req: { user: JwtPayload },
+    @Query('verify_exists') verifyExists?: string,
   ) {
     if (typeof fileKey !== 'string' || !fileKey.trim()) {
       throw new BadRequestException('fileKey query parameter is required');
@@ -122,6 +123,9 @@ export class UploadController {
     this.authorizeModule(req.user.role, normalized.module);
     if (!(await this.uploadAccessService.canReadFile(req.user, normalized.fileKey))) {
       throw new NotFoundException('File not found');
+    }
+    if (verifyExists === 'true') {
+      await this.s3Service.assertFileExists(normalized.fileKey);
     }
 
     const readUrl = await this.s3Service.generateReadUrl(

@@ -35,6 +35,7 @@ describe('MerchantService.update account identity', () => {
       usersService as any,
       {} as any,
       {} as any,
+      {} as any,
     );
   }
 

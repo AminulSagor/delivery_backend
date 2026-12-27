@@ -4,6 +4,8 @@ import {
   IsUUID,
   IsDateString,
   IsInt,
+  IsString,
+  MaxLength,
   Min,
   Max,
 } from 'class-validator';
@@ -11,6 +13,11 @@ import { Type } from 'class-transformer';
 import { TransferRecordStatus } from '../../common/enums/transfer-record-status.enum';
 
 export class TransferRecordQueryDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(150)
+  search?: string;
+
   @IsOptional()
   @IsEnum(TransferRecordStatus)
   status?: TransferRecordStatus;

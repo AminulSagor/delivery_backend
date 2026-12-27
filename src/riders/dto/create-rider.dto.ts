@@ -8,6 +8,7 @@ import {
   IsNumber,
   Min,
   MinLength,
+  MaxLength,
 } from 'class-validator';
 import { BikeType } from '../entities/rider.entity';
 import { Transform, TransformFnParams } from 'class-transformer';
@@ -94,6 +95,15 @@ export class CreateRiderDto {
   @IsString()
   @IsOptional()
   bank_branch?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(255)
+  bank_account_holder_name?: string;
+
+  @IsOptional()
+  @Matches(/^\d{9}$/, { message: 'Bank routing number must contain 9 digits' })
+  bank_routing_number?: string;
 
   // Documents
   @IsString()

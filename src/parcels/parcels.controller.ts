@@ -86,6 +86,32 @@ export class ParcelsController {
     };
   }
 
+  @Get('bulk-template')
+  @Roles(UserRole.MERCHANT)
+  async downloadBulkOrderTemplate(
+    @CurrentUser('merchantId') merchantId: string,
+    @Res() response: Response,
+  ) {
+    if (!merchantId) throw new ForbiddenException('merchantId missing in auth token');
+    const stores = await this.parcelsService.getApprovedBulkOrderStores(merchantId);
+    const file = await this.parcelImportParser.createBulkOrderTemplate(stores);
+    response.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    response.setHeader('Content-Disposition', 'attachment; filename="bulk-order-template.xlsx"');
+    response.send(file);
+  }
+
+  @Post('bulk-preview')
+  @HttpCode(HttpStatus.OK)
+  @Roles(UserRole.MERCHANT)
+  @UseInterceptors(FileInterceptor('file', { storage: memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } }))
+  async previewBulkOrderWorkbook(
+    @CurrentUser('merchantId') merchantId: string,
+    @UploadedFile() file: Express.Multer.File,
+  ) {
+    if (!merchantId) throw new ForbiddenException('merchantId missing in auth token');
+    return { rows: await this.parcelImportParser.readBulkOrderGrid(file) };
+  }
+
   @Post('calculate-pricing')
   @HttpCode(HttpStatus.OK)
   @Roles(UserRole.MERCHANT)
@@ -179,6 +205,7 @@ export class ParcelsController {
     const {
       status,
       activeStatus,
+      includeStatusOptions,
       storeId,
       merchantId,
       page,
@@ -225,10 +252,12 @@ export class ParcelsController {
         maxAmount,
         deliveryType,
         activeStatus,
+        includeStatusOptions === 'true',
       );
       return {
         parcels: result.items.map(toParcelListItem),
         pagination: result.pagination,
+        available_statuses: result.available_statuses,
         message: 'Parcels retrieved successfully',
       };
     }
@@ -289,10 +318,12 @@ export class ParcelsController {
       deliveryType,
       storeId,
       hubId,
+      includeStatusOptions === 'true',
     );
     return {
       parcels: result.items.map(toParcelListItem),
       pagination: result.pagination,
+      available_statuses: result.available_statuses,
       message: 'Parcels retrieved successfully',
     };
   }

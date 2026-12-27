@@ -1,7 +1,7 @@
 import { ParcelTrackingEvent } from './entities/parcel-tracking-event.entity';
 import { Parcel, ParcelStatus } from './entities/parcel.entity';
 import { buildParcelTimeline } from './parcel-timeline';
-import { ParcelTrackingEventType as Event } from './parcel-tracking.types';
+import { ParcelTrackingActorType as Actor, ParcelTrackingEventType as Event } from './parcel-tracking.types';
 import { ParcelTrackingService } from './services/parcel-tracking.service';
 
 const occurredAt = new Date('2026-10-16T09:00:00.000Z');
@@ -41,6 +41,20 @@ const linkedReturn = Object.assign(new Parcel(), {
 });
 
 describe('role-scoped parcel timeline', () => {
+  it('shows the rider phone and recorded panel only to authorized staff', () => {
+    const assignment = event('assignment', Event.RIDER_ASSIGNED, {
+      actor_name: 'Fixture Manager',
+      actor_type: Actor.HUB,
+      rider_name: 'Fixture Rider',
+      rider_id: 'rider-1',
+    });
+    const entries = [{ parcel: forward, event: assignment }];
+    const contacts = new Map([['rider-1', '01700000001']]);
+    expect(buildParcelTimeline(forward, [], entries, { role: 'ADMIN' }, contacts).events[0].details)
+      .toEqual(['Rider: Fixture Rider · 01700000001', 'Updated by Fixture Manager (Hub)']);
+    expect(buildParcelTimeline(forward, [], entries, { role: 'MERCHANT' }, contacts).events[0].details).toEqual([]);
+    expect(buildParcelTimeline(forward, [], entries, { role: 'CUSTOMER' }, contacts).events[0].details).toEqual([]);
+  });
   it('returns a customer allowlist and keeps repeated transfer events', () => {
     const metadata = { privateNote: 'private-note', reason: 'private reason' };
     const events = [

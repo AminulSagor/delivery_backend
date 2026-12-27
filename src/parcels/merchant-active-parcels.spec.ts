@@ -85,6 +85,40 @@ describe('Merchant Active Parcel list', () => {
     );
   });
 
+  it('keeps Merchant Active status options in the searched scope across pages', async () => {
+    const { controller, query } = setUp();
+    const options = {
+      select: jest.fn().mockReturnThis(),
+      distinct: jest.fn().mockReturnThis(),
+      orderBy: jest.fn().mockReturnThis(),
+      getRawMany: jest.fn().mockResolvedValue([
+        { status: ParcelStatus.IN_HUB },
+        { status: ParcelStatus.IN_TRANSIT },
+      ]),
+    };
+    const clone = jest.fn().mockReturnValue(options);
+    Object.assign(query, { clone });
+
+    const result = await controller.findAll(user, {
+      status: 'ACTIVE',
+      activeStatus: ParcelStatus.IN_TRANSIT,
+      search: 'order-123',
+      page: 2,
+      limit: 2,
+      includeStatusOptions: 'true',
+    });
+
+    expect(query.andWhere).toHaveBeenNthCalledWith(3, expect.stringContaining('parcel.merchant_order_id'), { keyword: '%order-123%' });
+    expect(query.andWhere).toHaveBeenNthCalledWith(4, 'parcel.status = :activeStatus', { activeStatus: ParcelStatus.IN_TRANSIT });
+    expect(clone.mock.invocationCallOrder[0]).toBeGreaterThan(query.andWhere.mock.invocationCallOrder[2]);
+    expect(clone.mock.invocationCallOrder[0]).toBeLessThan(query.andWhere.mock.invocationCallOrder[3]);
+    expect(query.skip).toHaveBeenCalledWith(2);
+    expect(result).toMatchObject({
+      available_statuses: [ParcelStatus.IN_HUB, ParcelStatus.IN_TRANSIT],
+      pagination: { page: 2, limit: 2, total: 4, totalPages: 2 },
+    });
+  });
+
   it('continues to support Pending queries outside the Active scope', async () => {
     const { controller, query } = setUp();
     await controller.findAll(user, { status: ParcelStatus.PENDING });

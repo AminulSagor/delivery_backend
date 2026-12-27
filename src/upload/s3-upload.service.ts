@@ -1,6 +1,7 @@
 import {
   Injectable,
   InternalServerErrorException,
+  NotFoundException,
   Logger,
   OnModuleInit,
 } from '@nestjs/common';
@@ -9,6 +10,7 @@ import {
   S3Client,
   PutObjectCommand,
   GetObjectCommand,
+  HeadObjectCommand,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 
@@ -123,6 +125,25 @@ export class S3Service implements OnModuleInit {
     } catch (error) {
       this.logger.error('S3 Read URL Error:', error);
       throw new InternalServerErrorException('Could not generate read URL');
+    }
+  }
+
+  async assertFileExists(fileKey: string): Promise<void> {
+    this.checkConfiguration();
+    try {
+      const path = /^https?:\/\//i.test(fileKey)
+        ? decodeURIComponent(new URL(fileKey).pathname.replace(/^\/+/, ''))
+        : fileKey;
+      const key = path.startsWith(this.bucketName + '/') ? path.slice(this.bucketName.length + 1) : path;
+      await this.s3Client!.send(new HeadObjectCommand({
+        Bucket: this.bucketName,
+        Key: key,
+      }));
+    } catch (error) {
+      if (error?.$metadata?.httpStatusCode === 404) {
+        throw new NotFoundException('File not found');
+      }
+      throw new InternalServerErrorException('Could not verify file availability');
     }
   }
 }

@@ -81,6 +81,7 @@ describe('MerchantService statistics', () => {
       {} as any,
       {} as any,
       {} as any,
+      {} as any,
     );
 
     const result = await service.getMerchantOverview('merchant-1', {

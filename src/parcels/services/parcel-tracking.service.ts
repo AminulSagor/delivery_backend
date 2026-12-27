@@ -3,6 +3,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { EntityManager, FindOptionsWhere, In, Repository } from 'typeorm';
 import { Parcel, ParcelStatus } from '../entities/parcel.entity';
 import { ParcelTrackingEvent } from '../entities/parcel-tracking-event.entity';
+import { Rider } from '../../riders/entities/rider.entity';
 import { buildParcelTimeline, type TimelineAudience } from '../parcel-timeline';
 import {
   PARCEL_STATUS_EVENT,
@@ -93,7 +94,23 @@ export class ParcelTrackingService {
       );
       entries.push(...events.map((event) => ({ parcel: linked, event })));
     }
-    return buildParcelTimeline(parcel, linkedReturns, entries, audience);
+    const riderIds = [...new Set(entries.flatMap(({ event }) =>
+      event.rider_id && (event.event_type === ParcelTrackingEventType.RIDER_ASSIGNED ||
+        event.event_type === ParcelTrackingEventType.RIDER_TRANSFERRED)
+        ? [event.rider_id] : [],
+    ))];
+    const riderPhones = new Map<string, string>();
+    if (staff && riderIds.length) {
+      const riders = await this.parcelRepository.manager.find(Rider, {
+        where: { id: In(riderIds), ...(audience.role === 'HUB' && { hub_id: audience.hubId }) },
+        relations: { user: true },
+        select: { id: true, user: { id: true, phone: true } },
+      });
+      for (const rider of riders) {
+        if (rider.user?.phone) riderPhones.set(rider.id, rider.user.phone);
+      }
+    }
+    return buildParcelTimeline(parcel, linkedReturns, entries, audience, riderPhones);
   }
 
   async record(

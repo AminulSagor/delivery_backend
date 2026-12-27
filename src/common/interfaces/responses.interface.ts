@@ -504,6 +504,8 @@ function toFullRiderSummary(rider: any) {
     bank_name: rider.bank_name ?? null,
     bank_account_number: rider.bank_account_number ?? null,
     bank_branch: rider.bank_branch ?? null,
+    bank_account_holder_name: rider.bank_account_holder_name ?? null,
+    bank_routing_number: rider.bank_routing_number ?? null,
     nid_front_photo: rider.nid_front_photo ?? null,
     nid_back_photo: rider.nid_back_photo ?? null,
     license_front_photo: rider.license_front_photo ?? null,

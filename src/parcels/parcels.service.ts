@@ -155,6 +155,7 @@ interface ParcelListFilterOptions {
   deliveryType?: DeliveryType;
   paymentStatus?: PaymentStatus;
   includeLinkedReturnInSearch?: boolean;
+  includeOutcomeDetailsInSearch?: boolean;
 }
 import { User } from '../users/entities/user.entity';
 import { ParcelReportQueryDto } from 'src/hubs/dto/parcel-report-query.dto';
@@ -2104,7 +2105,8 @@ export class ParcelsService {
     maxAmount?: number,
     deliveryType?: DeliveryType,
     activeStatus?: MerchantActiveParcelStatus,
-  ): Promise<PaginatedResponse<Parcel>> {
+    includeStatusOptions = false,
+  ): Promise<PaginatedResponse<Parcel> & { available_statuses?: ParcelStatus[] }> {
     try {
       if (!merchantId) {
         throw new ForbiddenException('Merchant ID is required');
@@ -2134,13 +2136,6 @@ export class ParcelsService {
           activeStatuses: MERCHANT_ACTIVE_PARCEL_STATUSES,
         });
         queryBuilder.andWhere('parcel.is_return_parcel IS NOT TRUE');
-        if (activeStatus) {
-          queryBuilder.andWhere('parcel.status = :activeStatus', {
-            activeStatus,
-          });
-        }
-      } else if (status) {
-        queryBuilder.andWhere('parcel.status = :status', { status });
       }
 
       if (startDate || endDate) {
@@ -2199,6 +2194,12 @@ export class ParcelsService {
         paymentStatus,
       });
 
+      const availableStatuses = includeStatusOptions ? await this.findAvailableStatuses(queryBuilder) : undefined;
+      if (status === 'ACTIVE' && activeStatus) {
+        queryBuilder.andWhere('parcel.status = :activeStatus', { activeStatus });
+      } else if (status && status !== 'ACTIVE') {
+        queryBuilder.andWhere('parcel.status = :status', { status });
+      }
       this.applyParcelListSorting(queryBuilder, sortBy, order);
 
       queryBuilder.skip((page - 1) * limit).take(limit);
@@ -2223,6 +2224,7 @@ export class ParcelsService {
       return {
         items,
         pagination,
+        ...(availableStatuses && { available_statuses: availableStatuses }),
       };
     } catch (error: any) {
       if (
@@ -2690,7 +2692,8 @@ export class ParcelsService {
     deliveryType?: DeliveryType,
     storeId?: string,
     hubId?: string,
-  ): Promise<PaginatedResponse<Parcel>> {
+    includeStatusOptions = false,
+  ): Promise<PaginatedResponse<Parcel> & { available_statuses?: ParcelStatus[] }> {
     try {
       const queryBuilder = this.parcelRepository
         .createQueryBuilder('parcel')
@@ -2714,8 +2717,6 @@ export class ParcelsService {
         queryBuilder.andWhere('parcel.status IN (:...activeStatuses)', {
           activeStatuses: this.activeParcelStatuses,
         });
-      } else if (status) {
-        queryBuilder.andWhere('parcel.status = :status', { status });
       }
 
       if (startDate || endDate) {
@@ -2779,6 +2780,10 @@ export class ParcelsService {
         paymentStatus,
       });
 
+      const availableStatuses = includeStatusOptions ? await this.findAvailableStatuses(queryBuilder) : undefined;
+      if (status && status !== 'ACTIVE') {
+        queryBuilder.andWhere('parcel.status = :status', { status });
+      }
       this.applyParcelListSorting(queryBuilder, sortBy, order);
 
       queryBuilder.skip((page - 1) * limit).take(limit);
@@ -2801,6 +2806,7 @@ export class ParcelsService {
       return {
         items,
         pagination,
+        ...(availableStatuses && { available_statuses: availableStatuses }),
       };
     } catch (error: any) {
       if (error instanceof BadRequestException) {
@@ -4132,6 +4138,7 @@ export class ParcelsService {
     minAmount?: number,
     maxAmount?: number,
     deliveryType?: DeliveryType,
+    scan?: string,
   ) {
     const skip = (page - 1) * limit;
 
@@ -4166,6 +4173,12 @@ export class ParcelsService {
       );
     }
 
+    if (scan?.trim()) {
+      queryBuilder.andWhere(
+        '(parcel.id::text = LOWER(:scan) OR UPPER(parcel.tracking_number) = UPPER(:scan) OR UPPER(parcel.parcel_tx_id) = UPPER(:scan))',
+        { scan: scan.trim() },
+      );
+    }
     this.applyParcelListFilters(queryBuilder, {
       search,
       merchantId,
@@ -5971,6 +5984,7 @@ export class ParcelsService {
       minAmount?: number;
       maxAmount?: number;
       deliveryType?: DeliveryType;
+      includeStatusOptions?: boolean;
     } = {},
   ) {
     const {
@@ -5988,6 +6002,7 @@ export class ParcelsService {
       minAmount,
       maxAmount,
       deliveryType,
+      includeStatusOptions = false,
     } = options;
     const skip = (page - 1) * limit;
 
@@ -6032,14 +6047,9 @@ export class ParcelsService {
           AND "processedReturn".is_return_parcel = true
       )`);
 
-    // Filter by specific status if provided
-    if (status && completedStatuses.includes(status)) {
-      queryBuilder.andWhere('parcel.status = :status', { status });
-    } else {
-      queryBuilder.andWhere('parcel.status IN (:...statuses)', {
-        statuses: completedStatuses,
-      });
-    }
+    queryBuilder.andWhere('parcel.status IN (:...statuses)', {
+      statuses: completedStatuses,
+    });
 
     // Filter by zone (using coverage area zone or area field)
     if (zone) {
@@ -6058,7 +6068,15 @@ export class ParcelsService {
       minAmount,
       maxAmount,
       deliveryType,
+      includeOutcomeDetailsInSearch: true,
     });
+
+    const availableStatuses = includeStatusOptions
+      ? await this.findAvailableStatuses(queryBuilder)
+      : undefined;
+    if (status && completedStatuses.includes(status)) {
+      queryBuilder.andWhere('parcel.status = :status', { status });
+    }
 
     this.applyParcelListSorting(
       queryBuilder,
@@ -6119,6 +6137,7 @@ export class ParcelsService {
 
     return {
       parcels: items,
+      ...(availableStatuses && { available_statuses: availableStatuses }),
       pagination: {
         total,
         page,
@@ -6217,20 +6236,6 @@ export class ParcelsService {
       { assignedStatus: ParcelStatus.ASSIGNED_TO_RIDER },
     );
 
-    // If caller requested a status filter, apply it. Otherwise list all assigned parcels.
-    if (statuses && statuses.length) {
-      queryBuilder.andWhere(
-        `CASE
-          WHEN parcel.hub_confirmation_status = :pendingStatusFilter
-            THEN COALESCE(parcel.rider_action_status, parcel.status::text)
-          ELSE parcel.status::text
-        END IN (:...statuses)`,
-        {
-          statuses: statuses,
-          pendingStatusFilter: 'PENDING',
-        },
-      );
-    }
     if (codStatus) {
       queryBuilder.andWhere('parcel.cod_status = :codStatus', { codStatus });
     }
@@ -6247,6 +6252,18 @@ export class ParcelsService {
       maxAmount,
       deliveryType,
     });
+
+    const outcome = `CASE
+      WHEN parcel.hub_confirmation_status = 'PENDING'
+        THEN COALESCE(parcel.rider_action_status, parcel.status::text)
+      ELSE parcel.status::text END`;
+    const availableStatuses = confirmableOnly
+      ? await queryBuilder.clone().select(outcome, 'status').distinct(true)
+        .orderBy('status', 'ASC').getRawMany<{ status: ParcelStatus }>()
+      : undefined;
+    if (statuses?.length) {
+      queryBuilder.andWhere(`${outcome} IN (:...statuses)`, { statuses });
+    }
 
     this.applyParcelListSorting(
       queryBuilder,
@@ -6293,6 +6310,7 @@ export class ParcelsService {
 
     return {
       parcels: items,
+      ...(availableStatuses && { available_statuses: availableStatuses.map(({ status }) => status) }),
       pagination: {
         total,
         page,
@@ -6705,6 +6723,7 @@ export class ParcelsService {
     minAmount?: number,
     maxAmount?: number,
     deliveryType?: DeliveryType,
+    includeStatusOptions = false,
   ) {
     const skip = (page - 1) * limit;
 
@@ -6745,10 +6764,6 @@ export class ParcelsService {
       });
     }
 
-    if (status) {
-      queryBuilder.andWhere('parcel.status = :status', { status });
-    }
-
     this.applyParcelListFilters(queryBuilder, {
       search,
       merchantId,
@@ -6761,6 +6776,13 @@ export class ParcelsService {
       maxAmount,
       deliveryType,
     });
+
+    const availableStatuses = includeStatusOptions
+      ? await this.findAvailableStatuses(queryBuilder)
+      : undefined;
+    if (status) {
+      queryBuilder.andWhere('parcel.status = :status', { status });
+    }
 
     this.applyParcelListSorting(
       queryBuilder,
@@ -6777,6 +6799,7 @@ export class ParcelsService {
 
     return {
       parcels: items,
+      ...(availableStatuses && { available_statuses: availableStatuses }),
       pagination: { total, page, limit, totalPages: Math.ceil(total / limit) },
     };
   }
@@ -7175,6 +7198,12 @@ export class ParcelsService {
     return parcel;
   }
 
+  private async findAvailableStatuses(query: SelectQueryBuilder<Parcel>) {
+    const rows = await query.clone().select('parcel.status', 'status').distinct(true)
+      .orderBy('status', 'ASC').getRawMany<{ status: ParcelStatus }>();
+    return rows.map(({ status }) => status);
+  }
+
   private applyParcelListFilters(
     queryBuilder: SelectQueryBuilder<Parcel>,
     filters: ParcelListFilterOptions,
@@ -7192,6 +7221,7 @@ export class ParcelsService {
       deliveryType,
       paymentStatus,
       includeLinkedReturnInSearch,
+      includeOutcomeDetailsInSearch,
     } = filters;
 
     if (merchantId) {
@@ -7271,6 +7301,13 @@ export class ParcelsService {
           coverageArea.zone ILIKE :keyword OR
           coverageArea.city ILIKE :keyword OR
           parcel.delivery_area ILIKE :keyword
+          ${includeOutcomeDetailsInSearch ? `
+          OR parcel.customer_address ILIKE :keyword
+          OR parcel.return_reason ILIKE :keyword
+          OR merchantUser.phone ILIKE :keyword
+          OR storeMerchantUser.full_name ILIKE :keyword
+          OR storeMerchantUser.phone ILIKE :keyword
+          ` : ''}
           ${includeLinkedReturnInSearch ? `
           OR linkedReturn.tracking_number ILIKE :keyword
           OR linkedReturn.parcel_tx_id ILIKE :keyword
@@ -7756,6 +7793,14 @@ export class ParcelsService {
    * single-parcel creation path. Invalid rows are reported without preventing
    * other rows in the same file from being created.
    */
+  getApprovedBulkOrderStores(merchantId: string) {
+    return this.storeRepository.find({
+      where: { merchant_id: merchantId, status: StoreStatus.APPROVED },
+      select: { id: true, business_name: true },
+      order: { business_name: 'ASC', id: 'ASC' },
+    });
+  }
+
   async bulkImportRows(
     rows: ParsedBulkImportRow[],
     userId: string,

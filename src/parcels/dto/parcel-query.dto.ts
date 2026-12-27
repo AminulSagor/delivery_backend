@@ -32,6 +32,10 @@ export enum ParcelAssignmentFilter {
 
 export class ParcelQueryDto extends PaginationDto {
   @IsOptional()
+  @IsIn(['true', 'false'])
+  includeStatusOptions?: string;
+
+  @IsOptional()
   @IsIn([...Object.values(ParcelStatus), 'ACTIVE'], {
     message: 'Invalid parcel status. Use a valid status or ACTIVE',
   })
