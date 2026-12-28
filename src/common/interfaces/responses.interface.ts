@@ -585,6 +585,7 @@ export function toParcelListItem(parcel: any): any {
     product_description: parcel.product_description ?? null,
     product_price: parcel.product_price ?? null,
     product_weight: parcel.product_weight ?? null,
+    quantity: parcel.quantity ?? 1,
     parcel_type: parcel.parcel_type ?? null,
     delivery_charge: parcel.delivery_charge ?? 0,
     weight_charge: parcel.weight_charge ?? 0,

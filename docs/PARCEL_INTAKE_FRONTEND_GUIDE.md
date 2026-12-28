@@ -4,6 +4,18 @@ This guide covers the hub parcel-receiving workflow and pickup-request APIs.
 The backend owns all charge calculations. The frontend must send actual parcel
 weight, never a manually calculated weight charge.
 
+### Merchant Bulk Order confirmation
+
+Merchant `POST /parcels` accepts an optional v4 UUID field `idempotency_key`.
+Generate one per draft and send the same key and parcel details when retrying.
+The API returns the existing parcel for a matching request from the same
+merchant. Reusing the key with different parcel details returns HTTP 409.
+`merchant_order_id` is still the merchant's reference and may repeat.
+
+The optional integer `quantity` is the item count of one parcel. It defaults to
+1 and is returned in the parcel details. Weight and charges apply to the parcel
+as a whole.
+
 ## 1. Load parcels awaiting receipt
 
 ```http

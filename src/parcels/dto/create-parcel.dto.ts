@@ -19,6 +19,10 @@ import { ParcelType } from '../../common/enums/parcel-type.enum';
 import { DeliveryType } from '../../common/enums/delivery-type.enum';
 
 export class CreateParcelDto {
+  @IsOptional()
+  @IsUUID('4')
+  idempotency_key?: string;
+
   // ===== MERCHANT REFERENCE =====
   // merchant_id comes from JWT (userId), not from body
 
@@ -97,14 +101,22 @@ export class CreateParcelDto {
   @IsOptional()
   @IsNumber({ maxDecimalPlaces: 2 })
   @Min(0)
+  @Max(99999999.99)
   @Type(() => Number)
   product_price?: number;
 
   @IsOptional()
   @IsNumber({ maxDecimalPlaces: 2 })
   @Min(0)
+  @Max(999.99)
   @Type(() => Number)
   product_weight?: number; // kg
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(2147483647)
+  quantity?: number;
 
   @IsOptional()
   @IsNumber()

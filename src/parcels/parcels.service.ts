@@ -1401,6 +1401,25 @@ export class ParcelsService {
       Math.round((Number(parcel.cod_amount || 0) - totalCharge) * 100) / 100;
   }
 
+  private async findMerchantCreationRequest(
+    merchantId: string,
+    key: string,
+    fingerprint: string,
+  ): Promise<Parcel | null> {
+    const parcel = await this.parcelRepository
+      .createQueryBuilder('parcel')
+      .addSelect('parcel.creation_request_fingerprint')
+      .where({ merchant_id: merchantId, creation_request_key: key })
+      .getOne();
+
+    if (parcel && parcel.creation_request_fingerprint !== fingerprint) {
+      throw new ConflictException(
+        'This draft already created a parcel with different details. Check the parcel list before creating another order.',
+      );
+    }
+    return parcel;
+  }
+
   async create(
     createParcelDto: CreateParcelDto,
     userId: string,
@@ -1424,6 +1443,19 @@ export class ParcelsService {
             'Merchant profile not found for this user. Please contact support.',
           );
         merchantId = merchant.id;
+      }
+
+      const { idempotency_key: requestKey, ...parcelInput } = createParcelDto;
+      const quantity = parcelInput.quantity ?? 1;
+      const deliveryType = parcelInput.delivery_type ?? DeliveryType.NORMAL;
+      let fingerprint: string | null = null;
+      if (requestKey) {
+        const normalizedInput = { ...parcelInput, quantity, delivery_type: deliveryType };
+        const canonicalInput = JSON.stringify(normalizedInput, Object.keys(normalizedInput).sort());
+        fingerprint = createHash('sha256').update(canonicalInput).digest('hex');
+
+        const saved = await this.findMerchantCreationRequest(merchantId, requestKey, fingerprint);
+        if (saved) return saved;
       }
 
       // Validate store and get pickup request
@@ -1552,9 +1584,12 @@ export class ParcelsService {
         null;
 
       const parcel = this.parcelRepository.create({
-        ...createParcelDto,
+        ...parcelInput,
         merchant_id: merchantId, // merchant_id references merchants table (FK constraint)
         merchant_order_id: createParcelDto.merchant_order_id, // From frontend
+        creation_request_key: requestKey ?? null,
+        creation_request_fingerprint: fingerprint,
+        quantity,
         customer_id: customer.id,
         tracking_number: trackingNumber,
         parcel_tx_id: parcelTxId, // Display ID like #139679
@@ -1562,7 +1597,7 @@ export class ParcelsService {
         status: ParcelStatus.PENDING,
         payment_status: PaymentStatus.UNPAID,
         financial_status: FinancialStatus.PENDING, // CRITICAL: Must always be PENDING on creation
-        delivery_type: createParcelDto.delivery_type || DeliveryType.NORMAL, // Default to Normal (1)
+        delivery_type: deliveryType,
         is_cod: isCod, // Auto-set based on product_price > 0
         cod_amount: codAmount, // Set from product_price
         is_exchange: createParcelDto.is_exchange || false, // Exchange flag
@@ -1600,6 +1635,11 @@ export class ParcelsService {
           }
         }
       } catch (error: any) {
+        if (error.code === '23505' && requestKey && fingerprint) {
+          // A concurrent request may have committed the same draft first.
+          const saved = await this.findMerchantCreationRequest(merchantId, requestKey, fingerprint);
+          if (saved) return saved;
+        }
         this.logger.error(`[PARCEL SAVE ERROR] ${error.message}`, error.stack);
         if (error.code === '23505')
           throw new BadRequestException(
@@ -1695,6 +1735,7 @@ export class ParcelsService {
         error instanceof NotFoundException ||
         error instanceof ForbiddenException ||
         error instanceof BadRequestException ||
+        error instanceof ConflictException ||
         error instanceof InternalServerErrorException
       )
         throw error;

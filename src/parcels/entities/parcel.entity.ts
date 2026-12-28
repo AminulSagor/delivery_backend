@@ -104,6 +104,10 @@ export enum CodStatus {
 @Entity('parcels')
 @Index(['store_id', 'status'])
 @Index(['parcel_tx_id'], { unique: true })
+@Index('UQ_parcels_merchant_creation_request', ['merchant_id', 'creation_request_key'], {
+  unique: true,
+  where: '"creation_request_key" IS NOT NULL',
+})
 export class Parcel {
   @PrimaryGeneratedColumn('uuid')
   id: string;
@@ -150,6 +154,12 @@ export class Parcel {
   @Column({ type: 'varchar', length: 100, nullable: true })
   merchant_order_id: string | null;
 
+  @Column({ type: 'uuid', nullable: true, select: false })
+  creation_request_key: string | null;
+
+  @Column({ type: 'varchar', length: 64, nullable: true, select: false })
+  creation_request_fingerprint: string | null;
+
   // ===== DELIVERY AREA (Merchant's pickup location) =====
   @Column({ type: 'text' })
   delivery_area: string;
@@ -183,6 +193,9 @@ export class Parcel {
 
   @Column({ type: 'decimal', precision: 5, scale: 2, default: 0 })
   product_weight: number;
+
+  @Column({ type: 'integer', default: 1 })
+  quantity: number;
 
   @Column({ type: 'smallint', nullable: true })
   parcel_type: ParcelType | null;
