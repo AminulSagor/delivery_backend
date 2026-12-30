@@ -17,6 +17,7 @@
     "start:prod": "node dist/main",
     "lint": "eslint \"{src,apps,libs}/**/*.ts\" --fix",
     "test:railway": "node test-railway-connection.js",
+    "banks:dry-run": "node scripts/bank-directory-dry-run.js",
     "typeorm": "ts-node -r tsconfig-paths/register ./node_modules/typeorm/cli.js -d src/data-source.ts",
     "typeorm:prod": "node ./node_modules/typeorm/cli.js migration:run -d dist/src/data-source.js",
     "typeorm:migrate": "npm run build && npm run typeorm migration:run",
