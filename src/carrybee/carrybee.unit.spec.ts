@@ -125,6 +125,36 @@ describe('CarrybeeService (unit)', () => {
     expect(parcelRepository.save).toHaveBeenCalled();
   });
 
+  it('uses the stored merchant destination for a return parcel', async () => {
+    const { mockCarrybeeApi, mockParcel, service } = setup();
+    Object.assign(mockParcel, {
+      is_return_parcel: true,
+      recipient_carrybee_city_id: 14,
+      recipient_carrybee_zone_id: 4,
+    });
+
+    await service.assignParcelToCarrybee(mockParcel.id, {}, 'hub-1');
+
+    expect(mockCarrybeeApi.createOrder).toHaveBeenCalledWith(
+      expect.objectContaining({ city_id: 14, zone_id: 4, area_id: undefined }),
+    );
+  });
+
+  it('rejects single assignment of a return with an incomplete merchant destination', async () => {
+    const { mockCarrybeeApi, mockParcel, parcelRepository, service } = setup();
+    Object.assign(mockParcel, {
+      is_return_parcel: true,
+      recipient_carrybee_city_id: 14,
+      recipient_carrybee_zone_id: null,
+    });
+
+    await expect(
+      service.assignParcelToCarrybee(mockParcel.id, {}, 'hub-1'),
+    ).rejects.toThrow('Return parcel is missing');
+    expect(mockCarrybeeApi.createOrder).not.toHaveBeenCalled();
+    expect(parcelRepository.save).not.toHaveBeenCalled();
+  });
+
   it('bulk assigns a parcel whose merchant store has no Carrybee mapping', async () => {
     const {
       mockCarrybeeApi,
@@ -266,6 +296,11 @@ describe('CarrybeeService (unit)', () => {
       'missing recipient location',
       { delivery_coverage_area: null },
       'Missing Carrybee location IDs',
+    ],
+    [
+      'return without a merchant destination',
+      { is_return_parcel: true, recipient_carrybee_zone_id: 4 },
+      'Return parcel is missing the merchant store’s Carrybee city or zone ID.',
     ],
   ])(
     'rejects %s before calling Carrybee',

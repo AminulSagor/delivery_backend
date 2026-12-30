@@ -648,6 +648,8 @@ describe('parcel lifecycle tracking', () => {
         merchant_id: 'merchant-1',
         business_name: 'Merchant Store',
         phone_number: '01700000000',
+        carrybee_city_id: 14,
+        carrybee_zone_id: 4,
       },
       merchant: null,
       status,
@@ -656,6 +658,8 @@ describe('parcel lifecycle tracking', () => {
       tracking_number: 'TRACK-1',
       merchant_order_id: 'ORDER-1',
       customer_address: 'Customer address',
+      recipient_carrybee_city_id: 14,
+      recipient_carrybee_zone_id: 50,
       delivery_area: 'Merchant address',
       product_description: 'Product',
       product_price: 100,
@@ -710,6 +714,8 @@ describe('parcel lifecycle tracking', () => {
         status: ParcelStatus.IN_HUB,
         current_hub_id: 'hub-1',
         cod_amount: 0,
+        recipient_carrybee_city_id: 14,
+        recipient_carrybee_zone_id: 4,
       }),
     );
     expect(

@@ -6908,6 +6908,8 @@ export class ParcelsService {
         is_return_parcel: true,
         merchant_id: merchantId,
         store_id: originalParcel.store_id,
+        recipient_carrybee_city_id: originalParcel.store?.carrybee_city_id || null,
+        recipient_carrybee_zone_id: originalParcel.store?.carrybee_zone_id || null,
         delivery_area: originalParcel.store?.area || originalParcel.delivery_area,
         customer_address: originalParcel.store?.business_address ||
           originalParcel.merchant?.full_address || originalParcel.delivery_area,

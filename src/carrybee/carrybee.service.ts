@@ -364,7 +364,12 @@ export class CarrybeeService {
       .leftJoinAndSelect('merchant.user', 'merchantUser')
       .where('parcel.current_hub_id = :hubId', { hubId })
       .andWhere('parcel.status = :status', { status: ParcelStatus.IN_HUB })
-      .andWhere('parcel.assigned_rider_id IS NULL');
+      .andWhere('parcel.assigned_rider_id IS NULL')
+      .andWhere(`(
+        parcel.is_return_parcel IS NOT TRUE OR (
+          parcel.recipient_carrybee_city_id > 0 AND parcel.recipient_carrybee_zone_id > 0
+        )
+      )`);
 
     if (merchantId) {
       queryBuilder.andWhere('parcel.merchant_id = :merchantId', { merchantId });
@@ -575,19 +580,11 @@ export class CarrybeeService {
       parcel.delivery_type,
     );
 
-    const coverageArea = parcel.delivery_coverage_area;
-    const recipientCityId =
-      coverageArea?.city_id || parcel.recipient_carrybee_city_id;
-    const recipientZoneId =
-      coverageArea?.zone_id || parcel.recipient_carrybee_zone_id;
-    const recipientAreaId =
-      coverageArea?.area_id || parcel.recipient_carrybee_area_id;
-
-    if (!recipientCityId || !recipientZoneId) {
-      throw new BadRequestException(
+    const { cityId: recipientCityId, zoneId: recipientZoneId, areaId: recipientAreaId } =
+      this.getAssignmentLocation(
+        parcel,
         'Parcel must have a valid delivery coverage area with Carrybee location IDs (city_id, zone_id).',
       );
-    }
 
     const recipientAddress = parcel.customer_address?.trim() || '';
     if (recipientAddress.length < 10) {
@@ -717,6 +714,24 @@ export class CarrybeeService {
   }
 
   // ===== SINGLE ASSIGNMENT HELPER =====
+  private getAssignmentLocation(parcel: Parcel, missingLocationMessage: string) {
+    // A return goes to the merchant store, so original delivery coverage is irrelevant.
+    const coverageArea = parcel.is_return_parcel ? undefined : parcel.delivery_coverage_area;
+    const cityId = coverageArea?.city_id || parcel.recipient_carrybee_city_id;
+    const zoneId = coverageArea?.zone_id || parcel.recipient_carrybee_zone_id;
+    const areaId = coverageArea?.area_id || parcel.recipient_carrybee_area_id;
+
+    if (!cityId || !zoneId || (parcel.is_return_parcel && (cityId < 0 || zoneId < 0))) {
+      throw new BadRequestException(
+        parcel.is_return_parcel
+          ? 'Return parcel is missing the merchant store’s Carrybee city or zone ID.'
+          : missingLocationMessage,
+      );
+    }
+
+    return { cityId, zoneId, areaId };
+  }
+
   private async assignSingleParcel(
     parcelId: string,
     provider: ThirdPartyProvider,
@@ -775,13 +790,10 @@ export class CarrybeeService {
       parcel.delivery_type,
     );
 
-    const coverageArea = parcel.delivery_coverage_area;
-    const cityId = coverageArea?.city_id || parcel.recipient_carrybee_city_id;
-    const zoneId = coverageArea?.zone_id || parcel.recipient_carrybee_zone_id;
-    const areaId = coverageArea?.area_id || parcel.recipient_carrybee_area_id;
-
-    if (!cityId || !zoneId)
-      throw new BadRequestException('Missing Carrybee location IDs');
+    const { cityId, zoneId, areaId } = this.getAssignmentLocation(
+      parcel,
+      'Missing Carrybee location IDs',
+    );
 
     // Text Validations
     const address = parcel.customer_address?.trim() || '';
